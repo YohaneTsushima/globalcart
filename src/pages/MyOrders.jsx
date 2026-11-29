@@ -66,6 +66,12 @@ function groupOrdersOf(group) {
   return [];
 }
 
+// 后付款订单：货款延后到付国际运费时一起收，列表上不出现独立的「付款」入口
+function isDeferredOrder(order) {
+  if (!order) return false;
+  return order.payment_status === "deferred" || order.payment_mode === "deferred";
+}
+
 const IS_DEV_MOCK = import.meta.env.VITE_DEV_MOCK === 'true';
 
 const ALL_COLUMNS = [
@@ -615,8 +621,8 @@ export default function MyOrders() {
   // Orders eligible for bulk payment
   // 注意：这里必须包含拆单子单，否则表头「全选」勾不上整个拆单组；
   // 真正发起批量付款时再用 selectedPaymentPending 排除子单（付款只挂在父单上）。
-  const paymentPendingOrders = flatOrders.filter(o => o.order_status === "payment_pending" && o.payment_status !== "awaiting_confirmation");
-  const selectedPaymentPending = flatOrders.filter(o => !o.parent_order_id && selectedIds.includes(o.id) && o.order_status === "payment_pending" && o.payment_status !== "awaiting_confirmation");
+  const paymentPendingOrders = flatOrders.filter(o => o.order_status === "payment_pending" && o.payment_status !== "awaiting_confirmation" && !isDeferredOrder(o));
+  const selectedPaymentPending = flatOrders.filter(o => !o.parent_order_id && selectedIds.includes(o.id) && o.order_status === "payment_pending" && o.payment_status !== "awaiting_confirmation" && !isDeferredOrder(o));
 
   // Orders eligible for bulk archive (only if user has archive permission)
   const deliveredOrders = canArchiveOrder ? flatOrders.filter(o => o.order_status === "delivered" && !o.is_archived) : [];
@@ -683,7 +689,12 @@ export default function MyOrders() {
           {order.pool?.pool_code || order.pool_code}
         </button>
       )}
-      {order.order_status === "payment_pending" && order.payment_status !== "awaiting_confirmation" && (
+      {isDeferredOrder(order) && (
+        <span className="inline-flex items-center gap-1 text-xs bg-amber-50 text-amber-700 border border-amber-200 px-1.5 py-0.5 rounded-full font-medium">
+          <Truck className="w-3 h-3" />后付款 · 运费时结清
+        </span>
+      )}
+      {order.order_status === "payment_pending" && order.payment_status !== "awaiting_confirmation" && !isDeferredOrder(order) && (
         order.parent_order_id ? (
           // 拆单产生的子订单共用父订单的付款记录，付款只在父单上操作
           <span className="text-xs text-gray-400">请在主订单付款</span>
@@ -1303,7 +1314,7 @@ export default function MyOrders() {
                   <tr key={order.id} className={`hover:bg-gray-50 cursor-pointer ${selectedIds.includes(order.id) ? "bg-teal-50/50" : ""}`}
                     onClick={() => setSelectedOrder(order)}>
                     <td className="px-3 py-3" onClick={e => e.stopPropagation()}>
-                      {!showArchived && (order.order_status === "in_warehouse" || order.order_status === "in_storage" || bulkDeliverStatuses.includes(order.order_status) || (order.order_status === "payment_pending" && order.payment_status !== "awaiting_confirmation") || (order.order_status === "delivered" && !order.is_archived)) && (
+                      {!showArchived && (order.order_status === "in_warehouse" || order.order_status === "in_storage" || bulkDeliverStatuses.includes(order.order_status) || (order.order_status === "payment_pending" && order.payment_status !== "awaiting_confirmation" && !isDeferredOrder(order)) || (order.order_status === "delivered" && !order.is_archived)) && (
                         <Checkbox checked={selectedIds.includes(order.id)} onCheckedChange={() => toggleSelect(order.id)} />
                       )}
                     </td>
@@ -1325,7 +1336,7 @@ export default function MyOrders() {
               const allGroupSelected = groupOrders.every(o => selectedIds.includes(o.id));
               const groupEligible = !showArchived && groupOrders.some(o =>
                 o.order_status === "in_warehouse" || o.order_status === "in_storage" || bulkDeliverStatuses.includes(o.order_status) ||
-                (o.order_status === "payment_pending" && o.payment_status !== "awaiting_confirmation") ||
+                (o.order_status === "payment_pending" && o.payment_status !== "awaiting_confirmation" && !isDeferredOrder(o)) ||
                 (o.order_status === "delivered" && !o.is_archived));
               return groupOrders.map((p, idx) => (
                 <tr key={p.id} className={`hover:bg-gray-50 cursor-pointer ${allGroupSelected ? "bg-teal-50/50" : ""}`}

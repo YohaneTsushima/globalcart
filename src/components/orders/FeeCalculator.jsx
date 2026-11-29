@@ -1,8 +1,11 @@
 import { Calculator } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 
-export default function FeeCalculator({ calculated, settings }) {
+export default function FeeCalculator({ calculated, settings, paymentMode }) {
   if (!calculated) return null;
+
+  const isDeferred = paymentMode === "deferred";
+  const deferredSurchargeRate = parseFloat(settings?.deferred_payment_surcharge_rate) || 0;
 
   return (
     <Card className="border-gray-200 bg-gray-50">
@@ -62,7 +65,18 @@ export default function FeeCalculator({ calculated, settings }) {
         </div>
 
         {/* 应付金额高亮 */}
-        {settings.prepay_enabled!== 'false' ? (
+        {isDeferred ? (
+          <div className="flex items-center justify-between bg-amber-50 border border-amber-300 rounded-lg px-4 py-3">
+            <div>
+              <span className="text-sm text-amber-800 font-medium">本次无需付款</span>
+              <p className="text-xs text-amber-600 mt-0.5">
+                货款 ¥{Math.round(calculated.totalJpy).toLocaleString()} 将在支付国际运费时一并结算
+                {deferredSurchargeRate > 0 ? `（含后付款加算 ${deferredSurchargeRate}%）` : ""}
+              </p>
+            </div>
+            <span className="text-xl font-bold text-amber-600">¥0</span>
+          </div>
+        ) : settings.prepay_enabled!== 'false' ? (
           <div className="flex items-center justify-between bg-red-50 border border-red-300 rounded-lg px-4 py-3">
             <div>
               <span className="text-sm text-gray-700 font-medium">本次应付预付款 ({calculated.prepayRate}%)</span>

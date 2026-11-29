@@ -30,6 +30,15 @@ const DEFAULT_PREPAY_RATE = 0.80;
 // 拆单序号（一、二、三……）
 const CN_NUMBERS = ["一", "二", "三", "四", "五", "六", "七", "八", "九", "十"];
 
+// 前端 paymentMode → 后端 payment_mode；记账的周结/月结统一走后端 credit 分支
+const PAYMENT_MODE_MAP = {
+  prepay: "prepay",
+  fullpay: "fullpay_once",
+  deferred: "deferred",
+  credit_weekly: "credit",
+  credit_monthly: "credit",
+};
+
 // ────────────────────────────────────────────────────────────────────────────
 
 export default function SubmitOrder() {
@@ -47,7 +56,6 @@ export default function SubmitOrder() {
   const canPrePay = can("payment:pre_pay");
   const canFullPay = can("payment:pay_full_amount");
   const canDeferredPay = can("payment:deferred_pay");
-  const canApplyCredit = can("payment:apply_credit");
   const [rates, setRates] = useState(null);
   const [settings, setSettings] = useState({});
   const [activeRule, setActiveRule] = useState(null);
@@ -130,7 +138,7 @@ export default function SubmitOrder() {
       }
       const prepayOn = parsed.prepay_enabled;
       setPaymentMode(prepayOn ? "prepay" : "fullpay");
-      setUserCredit(null);
+      setUserCredit(r?.data?.user_credit || null);
       timer.done('data ready');
 
       setPaymentMethods(r?.data?.payment_methods || []);
@@ -387,6 +395,20 @@ export default function SubmitOrder() {
     const isCredit = paymentMode === "credit_weekly" || paymentMode === "credit_monthly";
     const isDeferred = paymentMode === "deferred";
 
+    // 记账下单：额度不足时直接拦下（后端会再校验一次），不降级成后付款
+    if (isCredit) {
+      if (!userCredit?.credit_enabled) {
+        toast.error("当前账号未开启记账，请选择其他付款方式");
+        return;
+      }
+      const available = Math.max(0, Number(userCredit.credit_balance_jpy || 0));
+      const totalJpy = calculated ? Number(calculated.totalJpy) || 0 : 0;
+      if (totalJpy > available) {
+        toast.error(`记账可用额度不足（可用 ¥${available.toLocaleString()}），请选择其他付款方式`);
+        return;
+      }
+    }
+
     // 拆单校验：每个订单至少要有 1 日元货款
     if (splitIndex > 0) {
       const totalForSplit = parseFloat(form.estimated_jpy) || 0;
@@ -409,7 +431,7 @@ export default function SubmitOrder() {
     // credit → 0
 
     // paymentMode → payment_mode 映射
-    const paymentModeMap = { prepay: "prepay", fullpay: "fullpay_once", deferred: "deferred", credit_weekly: "credit", credit_monthly: "credit" };
+    const paymentModeMap = PAYMENT_MODE_MAP;
     
     // 获取用户选择的付款方式和对应货币
     const selectedCurrency = paymentMethod?.payment_currency || "";
@@ -440,7 +462,7 @@ export default function SubmitOrder() {
             credit_cycle: isCredit ? (paymentMode === "credit_weekly" ? "weekly" : "monthly") : null,
             order_status: isCredit ? "paid" : "payment_pending",
             payment_status: isCredit ? "paid" : "awaiting_payment",
-            payment_config_id: paymentMethod.id,
+            payment_config_id: paymentMethod?.id || null,
             user_note: form.user_note || "",
             payment_rate_jpy_cny: selectedCurrency === 'CNY' ? (rates?.jpy_cny || null) : null,
             notice_key: 'order_created',
@@ -581,9 +603,10 @@ export default function SubmitOrder() {
         payment_method: paymentMethod?.provider_key || paymentMethod?.method_name,
         online_store_tag: tagResult.tag_label,
         online_store_tag_color: tagResult.tag_color,
-        payment_mode: paymentMode || "prepay",
-        order_status: "payment_pending",
-        payment_status: "awaiting_payment",
+        payment_mode: PAYMENT_MODE_MAP[paymentMode] || "prepay",
+        credit_cycle: paymentMode === "credit_weekly" ? "weekly" : paymentMode === "credit_monthly" ? "monthly" : null,
+        order_status: PAYMENT_MODE_MAP[paymentMode] === "credit" ? "paid" : "payment_pending",
+        payment_status: PAYMENT_MODE_MAP[paymentMode] === "credit" ? "paid" : "awaiting_payment",
         user_note: form.user_note || "",
         note_image_url: form.note_image_url || "",
         selected_addon_ids: selectedAddons,
@@ -622,6 +645,11 @@ export default function SubmitOrder() {
       setSubmitting(false);
     }
   };
+
+  // 记账可用额度是否不够：不够时提交按钮置灰（后端 applyCreditBilling 还会再校验一次）
+  const isCreditMode = paymentMode === "credit_weekly" || paymentMode === "credit_monthly";
+  const creditAvailableJpy = Math.max(0, Number(userCredit?.credit_balance_jpy || 0));
+  const creditInsufficient = isCreditMode && Number(calculated?.totalJpy || 0) > creditAvailableJpy;
 
   return (
     <div className="max-w-8xl mx-auto space-y-6">
@@ -975,7 +1003,7 @@ export default function SubmitOrder() {
         </CardHeader>
         <CardContent className="space-y-5 pt-4">
         {/* 费用估算 - 智能显示 */}
-        <FeeCalculator calculated={calculated} settings={settings} />
+        <FeeCalculator calculated={calculated} settings={settings} paymentMode={paymentMode} />
 
         {/* 付款方式 */}
         {pageDataLoading ? (
@@ -997,7 +1025,6 @@ export default function SubmitOrder() {
           canPrePay={canPrePay}
           canFullPay={canFullPay}
           canDeferredPay={canDeferredPay}
-          canApplyCredit={canApplyCredit}
           userCredit={userCredit}
           calculated={calculated}
         />
@@ -1011,7 +1038,7 @@ export default function SubmitOrder() {
               type="button"
               variant="outline"
               className="w-full border-purple-300 text-purple-700 hover:bg-purple-50"
-              disabled={submitting || !form.order_name || !form.estimated_jpy || !paymentMethod || !(productUrls.some(u => u.trim()))}
+              disabled={submitting || !form.order_name || !form.estimated_jpy || (!isCreditMode && !paymentMethod) || creditInsufficient || !(productUrls.some(u => u.trim()))}
               onClick={handlePreShipmentSubmit}
             >
               <Truck className="w-4 h-4 mr-2" />
@@ -1020,7 +1047,7 @@ export default function SubmitOrder() {
             )}
             <Button
               type="submit"
-              disabled={submitting || !form.order_name || !form.estimated_jpy || !paymentMethod || !(productUrls.some(u => u.trim()))}
+              disabled={submitting || !form.order_name || !form.estimated_jpy || (!isCreditMode && !paymentMethod) || creditInsufficient || !(productUrls.some(u => u.trim()))}
               className="w-full bg-red-600 hover:bg-red-700"
             >
               <ShoppingBag className="w-4 h-4 mr-2" />

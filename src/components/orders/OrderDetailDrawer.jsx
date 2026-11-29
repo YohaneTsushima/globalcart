@@ -391,7 +391,7 @@ export default function OrderDetailDrawer({ order, currentUser, initialUserPrefe
 
           {/* Action buttons */}
           <div className="space-y-2 pt-1">
-            {status === "payment_pending" && order.payment_status !== "awaiting_confirmation" && (
+            {status === "payment_pending" && order.payment_status !== "awaiting_confirmation" && order.payment_status !== "deferred" && order.payment_mode !== "deferred" && (
               <>
                 {(order?.payment_due_date || order?.payment_deadline) && (
                   <div className="text-xs text-orange-600 text-center">
@@ -403,6 +403,11 @@ export default function OrderDetailDrawer({ order, currentUser, initialUserPrefe
                   <CreditCard className="w-4 h-4 mr-2" />立即付款
                 </Button>
               </>
+            )}
+            {status === "payment_pending" && (order.payment_status === "deferred" || order.payment_mode === "deferred") && (
+              <div className="rounded-md bg-amber-50 border border-amber-200 px-3 py-2 text-xs text-amber-700">
+                后付款订单：货款将在支付国际运费时一并结算，无需单独付款。
+              </div>
             )}
             {USER_CAN_RESUBMIT_PROOF_STATUSES.includes(status) && (
               <Button className="w-full bg-orange-600 hover:bg-orange-700 text-sm"

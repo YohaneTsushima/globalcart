@@ -472,6 +472,7 @@ export default function OrderDetailPanel({ orderId, onClose, onRefresh, currentU
                         pending: "待处理", 
                         awaiting_payment: "待付款", 
                         awaiting_confirmation: "待确认", 
+                        deferred: "后付款（运费时结算）", 
                         paid: "已付款", 
                         underpaid: "不足额", 
                         overpaid: "超额", 

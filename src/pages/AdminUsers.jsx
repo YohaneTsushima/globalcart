@@ -17,7 +17,7 @@ import TenantRoleManagerForUsers from "@/components/admin/TenantRoleManagerForUs
 import RoleCreationPanel from "@/components/admin/RoleCreationPanel";
 import UserPermissionManager from "@/components/admin/UserPermissionManager";
 import RolePermissionOverview from "@/components/admin/RolePermissionOverview";
-import CreditApplicationModal from "@/components/admin/CreditApplicationModal";
+import CreditBillModal from "@/components/admin/CreditBillModal";
 import { tenantManage } from "@/lib/tenantApi";
 import { MOCK_ADMIN_USERS_DATA } from "@/mock/adminUsersMock";
 import { toast } from "sonner";
@@ -564,7 +564,7 @@ export default function AdminUsers() {
                                ? 'text-blue-500 hover:bg-blue-50'
                                : 'text-gray-400 hover:bg-gray-100'
                            }`}
-                           title="记账申请"
+                           title="记账账单"
                          >
                            <CreditCard className="w-3.5 h-3.5" />
                          </button>
@@ -644,7 +644,7 @@ export default function AdminUsers() {
       )}
 
       {creditAppUser && (
-        <CreditApplicationModal
+        <CreditBillModal
           user={creditAppUser}
           onClose={() => setCreditAppUser(null)}
         />
