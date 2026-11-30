@@ -692,14 +692,50 @@ export default function OrderDetailPanel({ orderId, onClose, onRefresh, currentU
                     </div>
                   )}
 
-                  {/* Subtotal */}
-                  {order.payment_mode !== 'fullpay_once' && (
-                  <div className="border-t border-green-300 pt-2 flex justify-between items-center text-base">
-                    <span className="font-semibold text-green-900">预付款总额</span>
-                    <span className="font-bold text-green-900">
-                      {formatCurrency(order.prepayment_amount_jpy || 0, order.prepayment_currency)}
-                    </span>
-                  </div>
+                  {/* Subtotal：预付款金额存的是 prepayment_amount（后端 DTO 不带 _jpy 后缀），后付款则显示货款 */}
+                  {order.payment_mode !== 'fullpay_once' && (() => {
+                    const prepayAmount = order.prepayment_amount_jpy ?? order.prepayment_amount;
+                    const isDeferred = order.payment_mode === 'deferred';
+                    const balanceDue = Number(order.order_balance_due_jpy || 0);
+                    const balanceSurcharge = Number(order.order_balance_surcharge_jpy || 0);
+                    const hasBalance = balanceDue > 0 || balanceSurcharge > 0;
+                    const balanceSettled = !!order.order_balance_settled;
+                    // 有尾款时显示「货款总额 = 预付款 + 尾款」，避免只写 80% 让人以为总额就是 92
+                    const goodsTotal = Number(prepayAmount || 0) + balanceDue + balanceSurcharge;
+                    const label = isDeferred ? '货款（后付款，运费时结清）' : (hasBalance ? '货款总额' : '预付款总额');
+                    // prepayment_amount 一律按 JPY 存（prepayment_currency 可能被写成付款币种），没有金额就不渲染
+                    if (prepayAmount == null || Number(prepayAmount) <= 0) return null;
+                    return (
+                      <>
+                        <div className="border-t border-green-300 pt-2 flex justify-between items-center text-base">
+                          <span className="font-semibold text-green-900">{label}</span>
+                          <span className="font-bold text-green-900">
+                            {formatCurrency(hasBalance ? goodsTotal : Number(prepayAmount), 'JPY')}
+                          </span>
+                        </div>
+                        {hasBalance && (
+                          <div className="flex justify-between items-center text-xs text-green-600 pb-1">
+                            <span>
+                              已预付 {formatCurrency(Number(prepayAmount), 'JPY')}
+                              {balanceSurcharge > 0 && ` · 尾款加值 ${formatCurrency(balanceSurcharge, 'JPY')}`}
+                            </span>
+                            <span className={balanceSettled ? "text-green-600" : "text-amber-600"}>
+                              尾款 {formatCurrency(balanceDue, 'JPY')}{balanceSettled ? '（已随运费支付）' : '（随运费支付）'}
+                            </span>
+                          </div>
+                        )}
+                      </>
+                    );
+                  })()}
+
+                  {/* 记账订单走 credit_bill 扣额度，payment_method.paid_amount 为 0，单独标一行避免看起来「没付」 */}
+                  {!(order.paid_amount > 0) && String(order.payment_mode || "").startsWith("credit") && Number(order.prepayment_amount || 0) > 0 && (
+                    <div className="flex justify-between items-center py-1 text-blue-700">
+                      <span>已记账</span>
+                      <span className="font-medium">
+                        {formatCurrency(Number(order.prepayment_amount), 'JPY')}（记入记账账单，月结）
+                      </span>
+                    </div>
                   )}
 
                   {/* Paid amount */}
@@ -791,6 +827,29 @@ export default function OrderDetailPanel({ orderId, onClose, onRefresh, currentU
                         <span className="font-medium text-green-900">{formatCurrency(poolFees.packing_fee)}</span>
                       </div>
                     )}
+                    {(() => {
+                      // 预付款尾款：随这次运费一起收，结算后仍展示，标记「已支付」
+                      const balanceDue = Number(order.order_balance_due_jpy || 0);
+                      const balanceSurcharge = Number(order.order_balance_surcharge_jpy || 0);
+                      if (balanceDue <= 0 && balanceSurcharge <= 0) return null;
+                      const settled = !!order.order_balance_settled;
+                      return (
+                        <>
+                          {balanceDue > 0 && (
+                            <div className="flex justify-between items-center py-1">
+                              <span className="text-green-700">货款尾款（预付款剩余）{settled ? '（已支付）' : ''}</span>
+                              <span className="font-medium text-green-900">{formatCurrency(balanceDue)}</span>
+                            </div>
+                          )}
+                          {balanceSurcharge > 0 && (
+                            <div className="flex justify-between items-center py-1">
+                              <span className="text-green-700">尾款加值{settled ? '（已支付）' : ''}</span>
+                              <span className="font-medium text-green-900">{formatCurrency(balanceSurcharge)}</span>
+                            </div>
+                          )}
+                        </>
+                      );
+                    })()}
                   </div>
                 </div>
               )}

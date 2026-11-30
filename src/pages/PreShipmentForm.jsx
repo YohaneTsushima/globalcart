@@ -83,6 +83,8 @@ export default function PreShipmentForm() {
 
   // Pre-shipment feature settings
   const [preShipmentEnabled, setPreShipmentEnabled] = useState(true);
+  // 预付款开启时：预出货是「提前付运费」的附加功能，按需求只允许加入官方拼邮
+  const [prepayEnabled, setPrepayEnabled] = useState(false);
   const [fullpayOnceFeatureEnabled, setFullpayOnceFeatureEnabled] = useState(false);
   const [allowedMethodCodes, setAllowedMethodCodes] = useState([]);
   const [preShipmentSubmittedReminder, setPreShipmentSubmittedReminder] = useState("");
@@ -122,6 +124,14 @@ export default function PreShipmentForm() {
         const poolsRes = { data: { pools: Array.isArray(poolPage) ? poolPage : [] } };
         // Feature gate + allowed shipping methods whitelist
         if (tenantSettings['pre_shipment_enabled'] === 'false') setPreShipmentEnabled(false);
+        const prepayOn = tenantSettings['prepay_enabled'] === 'true' || tenantSettings['prepay_enabled'] === '1';
+        setPrepayEnabled(prepayOn);
+        // 预付款只作为「预出货到官方拼邮」的附加功能：强制走官方拼邮，不允许直接发货/中转
+        if (prepayOn) {
+          setConsType('official_pool');
+          setJoinOfficialPool(true);
+          setUseNewAddress(false);
+        }
         // fullpay_once_enabled defaults to false — only enabled when explicitly set to 'true'
         setFullpayOnceFeatureEnabled(tenantSettings['fullpay_once_enabled'] === 'true');
         if (tenantSettings['pre_shipment_submitted_reminder']) {
@@ -550,6 +560,14 @@ export default function PreShipmentForm() {
   };
 
   if (loading) {
+    // 没有 order_id 时加载副作用会直接 return，不能一直显示「加载中」
+    if (!orderId) {
+      return (
+        <div className="max-w-2xl mx-auto py-12 text-center text-gray-500">
+          <p className="text-sm">缺少订单参数，请从「我的订单」进入预出货填写。</p>
+          <Button variant="outline" size="sm" className="mt-4" onClick={() => navigate(createPageUrl("MyOrders"))}>返回我的订单</Button>
+        </div>);
+    }
     return <div className="max-w-2xl mx-auto py-12 text-center text-gray-400 text-sm">加载中...</div>;
   }
 
@@ -661,9 +679,14 @@ export default function PreShipmentForm() {
         <CardContent className="space-y-3">
           {/* Direct vs transit vs official pool */}
           <div className="space-y-2">
+            {prepayEnabled && (
+              <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                已开启预付款：预出货用于提前支付运费，只能加入官方拼邮。
+              </p>
+            )}
             {[
-            { key: "", label: "直接发货", desc: "货品直接从日本发往收货地址" },
-            ...(transitLocations.length > 0 ? [{ key: "transit", label: "发往中转地", desc: "货品先发往中转地，再自行安排" }] : []),
+            ...(prepayEnabled ? [] : [{ key: "", label: "直接发货", desc: "货品直接从日本发往收货地址" }]),
+            ...(!prepayEnabled && transitLocations.length > 0 ? [{ key: "transit", label: "发往中转地", desc: "货品先发往中转地，再自行安排" }] : []),
             { key: "official_pool", label: "加入官方拼邮", desc: "加入管理员创建的拼邮池，享受优惠运费" }].
             map((opt) =>
             <label key={opt.key} className={`flex items-start gap-3 p-3 rounded-xl border cursor-pointer transition-colors ${consType === opt.key ? "border-red-300 bg-red-50" : "border-gray-200 hover:bg-gray-50"}`}>
@@ -1209,7 +1232,7 @@ export default function PreShipmentForm() {
                           return pool ? `${pool.pool_code} · ${pool.title || ''}` : '选择拼邮池';
                         })()}
                       </span> :
-                      <span className="text-gray-500">🏷️ 默认匹配（自动推荐）</span>
+                      <span className="text-gray-500">🏷️ 不指定（入库后由管理员分配）</span>
                     }
                     <Search className="w-4 h-4 opacity-50" />
                   </Button>
@@ -1229,8 +1252,8 @@ export default function PreShipmentForm() {
                             {!selectedPoolId && <div className="w-2 h-2 rounded-full bg-blue-600" />}
                           </div>
                           <div className="flex-1">
-                            <p className="text-sm font-medium">🏷️ 默认匹配</p>
-                            <p className="text-xs text-gray-500">自动推荐同运输方式拼邮池</p>
+                            <p className="text-sm font-medium">🏷️ 不指定</p>
+                            <p className="text-xs text-gray-500">入库后由管理员按运输方式分配拼邮池</p>
                           </div>
                         </CommandItem>
                         {adminPools.map((pool) => (
@@ -1277,7 +1300,7 @@ export default function PreShipmentForm() {
                   className="mt-2 h-7 text-xs text-gray-500 w-full"
                   onClick={() => setSelectedPoolId("")}
                 >
-                  清除选择，使用默认匹配
+                  清除选择（入库后由管理员分配）
                 </Button>
               )}
             </div>

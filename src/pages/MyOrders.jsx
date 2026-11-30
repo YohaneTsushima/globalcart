@@ -4,7 +4,7 @@ import PaginationBar from "@/components/common/PaginationBar";
 import { base44 } from "@/api/base44Client";
 import { useCurrentUser } from "@/hooks/useCurrentUser";
 
-import { Package, RefreshCw, Search, CreditCard, Truck, CheckCircle, ChevronUp, ChevronDown, ChevronsUpDown, AlertCircle, Archive, ArchiveRestore, RotateCcw, Zap, X, Loader2, Scissors } from "lucide-react";
+import { Package, RefreshCw, Search, CreditCard, Truck, CheckCircle, ChevronUp, ChevronDown, ChevronsUpDown, AlertCircle, Archive, ArchiveRestore, RotateCcw, Zap, X, Loader2, Scissors, FileText, Upload } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import { createPageUrl } from "@/utils";
 import { usePermissions } from "@/hooks/usePermissions";
@@ -182,31 +182,55 @@ function CellValue({ col, order }) {
       }
       const amt = order.payable_amount;
       const cur = order.payment_currency || order.prepayment_currency || "JPY";
+      // 预付款标记：直接预付（prepay），或用记账支付预付款金额（credit/credit_weekly/credit_monthly）
+      const prepayMode = order.payment_mode === "prepay"
+        || String(order.payment_mode || "").startsWith("credit");
+      const prepayBadge = prepayMode && Number(order.prepayment_amount_jpy || 0) > 0 && (
+        <span className="inline-flex items-center gap-1 text-[10px] bg-sky-50 text-sky-700 border border-sky-200 px-1.5 py-0.5 rounded-full font-medium w-fit">
+          <CreditCard className="w-2.5 h-2.5" />预付款
+        </span>
+      );
+      let amountNode = null;
       if (!amt || amt <= 0) {
         const legacy = order.prepayment_amount_jpy || order.paid_amount || order.full_payment_amount;
-        if (!legacy) return <span className="text-sm text-gray-700">-</span>;
-        if (cur === "CNY") {
-          const num = parseFloat(legacy);
-          const display = num % 1 === 0 ? String(num) : String(parseFloat(num.toFixed(2)));
-          return <span className="text-sm text-gray-700">{`${display} yuan`}</span>;
+        if (legacy) {
+          if (cur === "CNY") {
+            const num = parseFloat(legacy);
+            const display = num % 1 === 0 ? String(num) : String(parseFloat(num.toFixed(2)));
+            amountNode = <span className="text-sm text-gray-700">{`${display} yuan`}</span>;
+          } else {
+            amountNode = <span className="text-sm text-gray-700">{`${Math.round(legacy).toLocaleString()} yen`}</span>;
+          }
         }
-        return <span className="text-sm text-gray-700">{`${Math.round(legacy).toLocaleString()} yen`}</span>;
-      }
-      if (cur === "CNY") {
+      } else if (cur === "CNY") {
         const num = parseFloat(amt);
         const display = num % 1 === 0 ? String(num) : String(parseFloat(num.toFixed(2)));
-        return <span className="text-sm text-gray-700 font-medium">{`${display} yuan`}</span>;
+        amountNode = <span className="text-sm text-gray-700 font-medium">{`${display} yuan`}</span>;
+      } else {
+        amountNode = <span className="text-sm text-gray-700 font-medium">{`${Math.round(amt).toLocaleString()} yen`}</span>;
       }
-      return <span className="text-sm text-gray-700 font-medium">{`${Math.round(amt).toLocaleString()} yen`}</span>;
+      if (!amountNode) return <span className="text-sm text-gray-700">-</span>;
+      return (
+        <div className="flex flex-col items-start gap-1">
+          {amountNode}
+          {prepayBadge}
+        </div>
+      );
     }
     case "weight_g":
       return <span className="text-sm text-gray-700">{order.weight_g ? `${order.weight_g}g` : "-"}</span>;
     case "order_status":
       return (
         <div className="flex flex-col items-start gap-1">
-          <Badge className={`text-xs ${getStatusColor(order.order_status, "user")}`}>
+          <Badge className={`text-xs whitespace-nowrap ${getStatusColor(order.order_status, "user")}`}>
             {getStatusLabel(order.order_status, "user")}
           </Badge>
+          {String(order.payment_mode || "").startsWith("credit") && (
+            <span className="inline-flex items-center gap-1 text-[10px] bg-indigo-50 text-indigo-700 border border-indigo-200 px-1.5 py-0.5 rounded-full font-medium whitespace-nowrap">
+              <CreditCard className="w-2.5 h-2.5" />
+              {order.payment_mode === "credit_weekly" ? "记账 · 周结" : "记账 · 月结"}
+            </span>
+          )}
           <StorageStatusBadge status={order.storage_status} feeAccrued={order.storage_fee_accrued} />
           {getStorageHint(order) && (
             <span className={`text-[11px] ${order.storage_status === "expired" ? "text-red-500" : "text-gray-500"}`}>
@@ -694,6 +718,18 @@ export default function MyOrders() {
           <Truck className="w-3 h-3" />后付款 · 运费时结清
         </span>
       )}
+      {order.order_status === "awaiting_payment_confirmation" && (
+        <div className="flex flex-col gap-1 items-start">
+          <Button size="sm" variant="outline" className="h-7 text-xs px-2" onClick={() => setSelectedOrder(order)}>
+            <FileText className="w-3 h-3 mr-1" />查看详情
+          </Button>
+          {!order.parent_order_id && (
+            <Button size="sm" variant="outline" className="h-7 text-xs px-2 text-blue-600 border-blue-200 hover:bg-blue-50" onClick={() => setPaymentOrder(order)}>
+              <Upload className="w-3 h-3 mr-1" />重新上传凭证
+            </Button>
+          )}
+        </div>
+      )}
       {order.order_status === "payment_pending" && order.payment_status !== "awaiting_confirmation" && !isDeferredOrder(order) && (
         order.parent_order_id ? (
           // 拆单产生的子订单共用父订单的付款记录，付款只在父单上操作
@@ -707,7 +743,7 @@ export default function MyOrders() {
           );
         })()
       )}
-      {pageData?.preShipmentEnabled && ["payment_pending", "paid", "pending_purchase", "purchased", "in_warehouse"].includes(order.order_status) && (() => {
+      {pageData?.preShipmentEnabled && !isDeferredOrder(order) && ["payment_pending", "paid", "pending_purchase", "purchased", "in_warehouse"].includes(order.order_status) && (() => {
         const inOfficialPoolPlan = order.pre_shipment?.consType === "official_pool"
           && !order.consolidation_pool_id
           && ["submitted", "pending_payment", "staged", "consumed"].includes(order.pre_shipment_status);
@@ -1278,7 +1314,7 @@ export default function MyOrders() {
               </th>
               {visibleCols.map(col => (
                 <th key={col.key}
-                  className={`px-3 py-2 text-left text-xs font-medium text-gray-500 whitespace-nowrap ${col.key === "order_status" ? "w-[132px]" : ""} ${col.sortable ? "cursor-pointer select-none hover:text-gray-800" : ""}`}
+                  className={`px-3 py-2 text-left text-xs font-medium text-gray-500 whitespace-nowrap ${col.key === "order_status" ? "w-[162px]" : ""} ${col.sortable ? "cursor-pointer select-none hover:text-gray-800" : ""}`}
                   onClick={() => col.sortable && handleSort(col.key)}>
                   <div className="flex items-center gap-1">
                     {col.label}
@@ -1355,9 +1391,20 @@ export default function MyOrders() {
                       idx === 0 ? (
                         <td key={col.key} className="px-3 py-3 align-middle" rowSpan={span}>
                           <div className="flex flex-col items-start gap-1">
-                            <Badge className={`text-xs ${getStatusColor(repr.order_status, "user")}`}>
+                            <Badge className={`text-xs whitespace-nowrap ${getStatusColor(repr.order_status, "user")}`}>
                               {getStatusLabel(repr.order_status, "user")}
                             </Badge>
+                            {isDeferredOrder(repr) && (
+                              <span className="inline-flex items-center gap-1 text-[10px] bg-amber-50 text-amber-700 border border-amber-200 px-1.5 py-0.5 rounded-full font-medium whitespace-nowrap">
+                                <Truck className="w-2.5 h-2.5" />后付款 · 运费时结清
+                              </span>
+                            )}
+                            {String(repr.payment_mode || "").startsWith("credit") && (
+                              <span className="inline-flex items-center gap-1 text-[10px] bg-indigo-50 text-indigo-700 border border-indigo-200 px-1.5 py-0.5 rounded-full font-medium whitespace-nowrap">
+                                <CreditCard className="w-2.5 h-2.5" />
+                                {repr.payment_mode === "credit_weekly" ? "记账 · 周结" : "记账 · 月结"}
+                              </span>
+                            )}
                             <StorageStatusBadge status={repr.storage_status} feeAccrued={repr.storage_fee_accrued} />
                             {getStorageHint(repr) && (
                               <span className={`text-[11px] ${repr.storage_status === "expired" ? "text-red-500" : "text-gray-500"}`}>

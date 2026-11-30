@@ -1456,7 +1456,7 @@ export default function AdminOrderEditModal({ order, initialItemSizeTemplates, o
                         onClick={async () => {
                           setRecalcingBalance(true);
                           setBalanceRecalcResult(null);
-                          const res = await base44.functions.invoke("recalculateOrderBalance", { order_id: order.id });
+                          const res = await base44.functions.invoke("order/info/recalculateBalance", { id: String(order.id) });
                           setRecalcingBalance(false);
                           if (res.data?.success) {
                             setBalanceRecalcResult(res.data);

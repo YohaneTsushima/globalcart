@@ -55,7 +55,6 @@ export default function SubmitOrder() {
   const canSelectOrderAddons = can("addon:select_order_value_added_services");
   const canPrePay = can("payment:pre_pay");
   const canFullPay = can("payment:pay_full_amount");
-  const canDeferredPay = can("payment:deferred_pay");
   const [rates, setRates] = useState(null);
   const [settings, setSettings] = useState({});
   const [activeRule, setActiveRule] = useState(null);
@@ -393,7 +392,6 @@ export default function SubmitOrder() {
       productUrls.filter((u) => u.trim()).join("\n");
     
     const isCredit = paymentMode === "credit_weekly" || paymentMode === "credit_monthly";
-    const isDeferred = paymentMode === "deferred";
 
     // 记账下单：额度不足时直接拦下（后端会再校验一次），不降级成后付款
     if (isCredit) {
@@ -635,7 +633,8 @@ export default function SubmitOrder() {
       }
 
       if (res.data?.id) {
-        navigate(createPageUrl(`PreShipmentForm`, { order_id: res.data.id }));
+        // createPageUrl 只接受页面名，查询参数必须自己拼（否则预出货页拿不到 order_id 会一直「加载中」）
+        navigate(`${createPageUrl("PreShipmentForm")}?order_id=${res.data.id}`);
       } else {
         toast.error(t('订单创建失败：服务器未返回订单信息', locale));
       }
@@ -647,9 +646,18 @@ export default function SubmitOrder() {
   };
 
   // 记账可用额度是否不够：不够时提交按钮置灰（后端 applyCreditBilling 还会再校验一次）
+  // 开启预付款时按预付款金额（如 80%）占用额度，与后端 creditAmountOf 口径一致
   const isCreditMode = paymentMode === "credit_weekly" || paymentMode === "credit_monthly";
   const creditAvailableJpy = Math.max(0, Number(userCredit?.credit_balance_jpy || 0));
-  const creditInsufficient = isCreditMode && Number(calculated?.totalJpy || 0) > creditAvailableJpy;
+  const creditBillingJpy = settings.prepay_enabled
+    ? Number(calculated?.prepayJpy || 0)
+    : Number(calculated?.totalJpy || 0);
+  const creditInsufficient = isCreditMode && creditBillingJpy > creditAvailableJpy;
+
+  // 预付款是「付款时机」的一种，只有当前选的是预付款时才引导走预出货；
+  // 后付款不需要当下付款，不显示预出货入口（预出货会强制官方拼邮 + 预付运费，与后付款语义冲突）
+  const isPrepayMode = !!settings.prepay_enabled && paymentMode === "prepay";
+  const needsPayMethodNow = !isCreditMode && paymentMode !== "deferred";
 
   return (
     <div className="max-w-8xl mx-auto space-y-6">
@@ -1024,7 +1032,6 @@ export default function SubmitOrder() {
           settings={settings}
           canPrePay={canPrePay}
           canFullPay={canFullPay}
-          canDeferredPay={canDeferredPay}
           userCredit={userCredit}
           calculated={calculated}
         />
@@ -1033,12 +1040,12 @@ export default function SubmitOrder() {
         {/* 提交按钮 */}
         {canSubmitOrder && (
           <div className="space-y-2">
-            {settings.pre_shipment_enabled && (
+            {settings.pre_shipment_enabled && paymentMode !== "deferred" && (
             <Button
               type="button"
               variant="outline"
               className="w-full border-purple-300 text-purple-700 hover:bg-purple-50"
-              disabled={submitting || !form.order_name || !form.estimated_jpy || (!isCreditMode && !paymentMethod) || creditInsufficient || !(productUrls.some(u => u.trim()))}
+              disabled={submitting || !form.order_name || !form.estimated_jpy || (needsPayMethodNow && !paymentMethod) || creditInsufficient || !(productUrls.some(u => u.trim()))}
               onClick={handlePreShipmentSubmit}
             >
               <Truck className="w-4 h-4 mr-2" />
@@ -1047,7 +1054,7 @@ export default function SubmitOrder() {
             )}
             <Button
               type="submit"
-              disabled={submitting || !form.order_name || !form.estimated_jpy || (!isCreditMode && !paymentMethod) || creditInsufficient || !(productUrls.some(u => u.trim()))}
+              disabled={submitting || isPrepayMode || !form.order_name || !form.estimated_jpy || (needsPayMethodNow && !paymentMethod) || creditInsufficient || !(productUrls.some(u => u.trim()))}
               className="w-full bg-red-600 hover:bg-red-700"
             >
               <ShoppingBag className="w-4 h-4 mr-2" />
@@ -1056,6 +1063,11 @@ export default function SubmitOrder() {
                 paymentMode === "deferred" ? t("提交需求（后付款）", locale) : t("提交并前往付款", locale)
               )}
             </Button>
+            {isPrepayMode && (
+              <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                已开启预付款：请点上方「填写预出货信息」提交，货款与预估运费一并支付。
+              </p>
+            )}
           </div>
         )}
         {!canSubmitOrder && (

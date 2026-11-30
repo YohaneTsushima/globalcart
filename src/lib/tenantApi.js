@@ -206,6 +206,7 @@ export const tenantEntity = {
   update:       (entity, id, data)    => mutate(entity, 'update', { id, data }).then(r => r.result || r.data?.result || r),
   delete:       (entity, id)          => mutate(entity, 'delete', { id }),
   sync:         (entity, data)        => mutate(entity, 'sync', {data}).then(r => r?.result || r?.data?.result || r),
+  saveBatch:    (entity, settings)    => mutate(entity, 'saveBatch', { data: { settings } }).then(r => r?.data || r?.result || []),
   one:          (entity, id)          => mutate(entity, 'one', { id }),
   layoutConfig: (entity)              => mutate(entity, 'layoutConfig'),
   homeConfig:   (entity)              => mutate(entity, 'homeConfig'),

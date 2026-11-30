@@ -5,10 +5,7 @@
  * Other: upload proof manually.
  */
 import { useState, useEffect, useRef } from "react";
-import { useNavigate } from "react-router-dom";
-import { createPageUrl } from "@/utils";
-import QRCode from 'qrcode';
-import { X, CreditCard, ExternalLink, CheckCircle, Loader2, Lock } from "lucide-react";
+import { X, CreditCard, ExternalLink, Loader2, Lock } from "lucide-react";
 import ImageUploader from "@/components/common/ImageUploader";
 import { base44 } from "@/api/base44Client";
 import { openAlipayPopup } from "@/lib/alipayUtils";
@@ -16,7 +13,6 @@ import { usePermissions } from "@/hooks/usePermissions";
 import { updateOrder } from "@/lib/tenantApi";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
-import { Input } from "@/components/ui/input";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import PaymentMethodSelector from "@/components/common/PaymentMethodSelector";
 import { ImageWithViewer } from "@/components/common/ImageViewer";
@@ -30,7 +26,6 @@ import { toast } from "sonner";
  * @param {function} onSuccess
  */
 export default function PaymentModal({ orderId, mode = "prepay", onClose, onSuccess }) {
-  const navigate = useNavigate();
   const { can } = usePermissions();
   const { user } = useCurrentUser();
 
@@ -62,10 +57,16 @@ export default function PaymentModal({ orderId, mode = "prepay", onClose, onSucc
     : isShipping
     ? order?.shipping_fee_amount
     : mode === 'prepay'
-    ? order?.prepayment_amount_jpy
+    ? (order?.prepayment_amount_jpy ?? order?.prepayment_amount)
     : order?.full_payment_amount;
 
-  let cur = isShipping ? (order?.shipping_fee_currency || "CNY") : (order?.prepayment_currency || order?.payment_currency || "JPY");
+  // 预付款金额入库时恒按 JPY 存，payment_currency 是「用户选择的收款币种」，
+  // 不能拿来当预付款金额的币种，否则 50 JPY 会被当成 50 CNY。
+  let cur = isShipping
+    ? (order?.shipping_fee_currency || "CNY")
+    : mode === "prepay"
+    ? (order?.prepayment_currency || "JPY")
+    : (order?.prepayment_currency || order?.payment_currency || "JPY");
 
   // For shipping: combine shipping fee + item size fee
   const itemSizeFee = isShipping && order?.item_size_extra_fee > 0 ? order.item_size_extra_fee : 0;

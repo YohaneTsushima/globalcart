@@ -176,9 +176,27 @@ export function calcFeeBreakdownPerUser({
       }
     }
 
+    // 后付款：货款延后到运费一并收，与后端 appendDeferredGoodsFees 口径一致。
+    // 已结算（deferred_settled_at 有值）或已付款的订单不再重复收取。
+    let deferredGoodsJpy = 0;
+    for (const o of userOrders) {
+      if (String(o.payment_timing || "") !== "goods_later") continue;
+      if (o.deferred_settled_at) continue;
+      if (String(o.payment_status || "").toLowerCase() === "paid") continue;
+      const goods = parseFloat(o.prepayment_amount);
+      const estimated = parseFloat(o.estimated_jpy) || 0;
+      const base = goods > 0 ? goods : estimated;
+      const surcharge = parseFloat(o.deferred_surcharge_jpy) || 0;
+      if (base <= 0 && surcharge <= 0) continue;
+      deferredGoodsJpy += Math.round(base + surcharge);
+    }
+
     const items = [];
     if (balanceDueJpy > 0) {
       items.push({ label: "货款尾款（未付货款差额）", amount_jpy: balanceDueJpy });
+    }
+    if (deferredGoodsJpy > 0) {
+      items.push({ label: "货款（后付款）", amount_jpy: deferredGoodsJpy });
     }
     if (balanceSurchargeJpy > 0) {
       const rateLabel = surchargeRateSet.size === 1 ? `（${[...surchargeRateSet][0]}%）` : "";
