@@ -4,8 +4,8 @@ import { useCurrentUser } from "@/hooks/useCurrentUser";
 import { usePermissions } from "@/hooks/usePermissions";
 import { Link } from "react-router-dom";
 import {
-  Search, UserPlus, Shield, AlertTriangle, ChevronDown, ChevronUp,
-  Pencil, Trash2, Ban, CheckCircle, X, CreditCard, Settings, Lock, FileText
+  Search, UserPlus, Shield,
+  Pencil, Trash2, Ban, CheckCircle, X, CreditCard, Lock, FileText
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -13,13 +13,11 @@ import { Badge } from "@/components/ui/badge";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Label } from "@/components/ui/label";
-import TenantRoleManagerForUsers from "@/components/admin/TenantRoleManagerForUsers";
 import RoleCreationPanel from "@/components/admin/RoleCreationPanel";
 import UserPermissionManager from "@/components/admin/UserPermissionManager";
 import RolePermissionOverview from "@/components/admin/RolePermissionOverview";
 import CreditBillModal from "@/components/admin/CreditBillModal";
 import { tenantManage } from "@/lib/tenantApi";
-import { MOCK_ADMIN_USERS_DATA } from "@/mock/adminUsersMock";
 import { toast } from "sonner";
 
 const ROLE_LABELS = {
@@ -44,6 +42,23 @@ function EditUserModal({ user: targetUser, currentUser, memberTiers, allRoles = 
   const [error, setError] = useState("");
   const [expandRoles, setExpandRoles] = useState(false);
   const [tenantRoles, setTenantRoles] = useState({});
+  // 未结清账单数（待还 + 待确认），有值时不允许关闭记账
+  const [openBillCount, setOpenBillCount] = useState(0);
+
+  useEffect(() => {
+    if (!targetUser.credit_enabled) return undefined;
+    let alive = true;
+    base44.functions.invoke("credit/bill/list", { user_id: Number(targetUser.id) })
+      .then((res) => {
+        if (!alive) return;
+        const s = res?.data?.summary || {};
+        setOpenBillCount(Number(s.unpaid_count || 0) + Number(s.pending_count || 0));
+      })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, [targetUser.id, targetUser.credit_enabled]);
+
+  const cannotDisableCredit = creditEnabled && openBillCount > 0;
 
   // When member tier changes, prefill credit defaults from the tier
   const handleTierChange = (tierId) => {
@@ -203,8 +218,13 @@ function EditUserModal({ user: targetUser, currentUser, memberTiers, allRoles = 
                 <Label className="text-sm">开启记账功能</Label>
                 <p className="text-xs text-gray-400 mt-0.5">开启后用户可使用记账付款</p>
               </div>
-              <Switch checked={creditEnabled} onCheckedChange={setCreditEnabled} />
+              <Switch checked={creditEnabled} onCheckedChange={setCreditEnabled} disabled={cannotDisableCredit} />
             </div>
+            {cannotDisableCredit && (
+              <p className="text-xs text-amber-600 bg-amber-50 border border-amber-200 rounded-md px-2 py-1.5">
+                还有 {openBillCount} 笔未结清账单，结清后才能关闭记账。
+              </p>
+            )}
 
             {creditEnabled && (
               <div className="space-y-3 bg-blue-50 border border-blue-100 rounded-lg p-3">

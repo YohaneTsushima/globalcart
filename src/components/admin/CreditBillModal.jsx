@@ -181,6 +181,7 @@ export default function CreditBillModal({ user, onClose }) {
                   还有 {openBillCount} 笔未结清账单，结清后才能关闭记账。
                 </p>
               )}
+              {form.enabled && (
               <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                 <div>
                   <Label className="text-xs text-gray-500">记账额度（JPY）</Label>
@@ -234,6 +235,7 @@ export default function CreditBillModal({ user, onClose }) {
                   </div>
                 )}
               </div>
+              )}
               <div className="flex justify-end">
                 <Button size="sm" onClick={handleSave} disabled={saving} className="h-8 text-xs">
                   {saving ? <Loader2 className="w-3.5 h-3.5 mr-1 animate-spin" /> : <Save className="w-3.5 h-3.5 mr-1" />}

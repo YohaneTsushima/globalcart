@@ -11,6 +11,7 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Checkbox } from "@/components/ui/checkbox";
 import AdminOrderEditModal from "@/components/admin/AdminOrderEditModal";
+import OrderDetailPanel from "@/components/orders/OrderDetailPanel";
 import SplitRequestReviewDialog from "@/components/orders/SplitRequestReviewDialog";
 import PreShipmentBadge from "@/components/admin/PreShipmentBadge";
 import ColumnCustomizer from "@/components/orders/ColumnCustomizer";
@@ -74,6 +75,8 @@ export default function AdminOrders() {
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
   const [selectedOrder, setSelectedOrder] = useState(null);
+  // 点击订单默认打开 OrderDetailPanel（与用户端一致）；此开关再叠一层管理员操作面板
+  const [showAdminEdit, setShowAdminEdit] = useState(false);
   const [selectedIds, setSelectedIds] = useState([]);
   const [bulkStatus, setBulkStatus] = useState("");
   const [bulkUpdating, setBulkUpdating] = useState(false);
@@ -422,6 +425,7 @@ export default function AdminOrders() {
     }
     // Open order details for other cases
     setSelectedOrder(order);
+    setShowAdminEdit(false);
   };
 
   const handleQuickOrdered = async (order) => {
@@ -449,6 +453,7 @@ export default function AdminOrders() {
 
   const handleQuickInWarehouse = async (order) => {
     setSelectedOrder(order);
+    setShowAdminEdit(false);
   };
 
   const handleDeleteCancelled = async (order) => {
@@ -918,7 +923,7 @@ export default function AdminOrders() {
                           // 只有「还没拆」的订单才需要进详情页拆分；已拆分的父单/子单各自直接「已下单」
                           (order.has_split_marker && !order.parent_order_id && order.split_index === -1)
                             ? <Button size="sm" variant="outline" className="h-6 text-xs px-2 text-indigo-600 border-indigo-200"
-                                onClick={() => setSelectedOrder(order)}>
+                                onClick={() => { setShowAdminEdit(false); setSelectedOrder(order); }}>
                                 查看详情
                               </Button>
                             : <Button size="sm" variant="outline" className="h-6 text-xs px-2 text-indigo-600 border-indigo-200"
@@ -1122,16 +1127,27 @@ export default function AdminOrders() {
         className="mt-1"
       />
 
-      {selectedOrder && canEditOrder && (
+      {selectedOrder && (
+        <OrderDetailPanel
+          orderId={selectedOrder.id}
+          currentUser={user}
+          onClose={() => { setSelectedOrder(null); setShowAdminEdit(false); }}
+          onRefresh={fetchOrders}
+          onAdminEdit={() => setShowAdminEdit(true)}
+        />
+      )}
+
+      {selectedOrder && showAdminEdit && canEditOrder && (
         <AdminOrderEditModal
           order={selectedOrder}
           initialItemSizeTemplates={itemSizeTemplates}
           shippingPools={shippingPools}
           currentUser={user}
           userProfileMap={userProfileMap}
-          onClose={() => setSelectedOrder(null)}
-          onSaved={() => { setSelectedOrder(null); fetchOrders(); }}
+          onClose={() => setShowAdminEdit(false)}
+          onSaved={() => { setShowAdminEdit(false); setSelectedOrder(null); fetchOrders(); }}
           onOpenPool={async (poolId, isOfficialPool = false) => {
+            setShowAdminEdit(false);
             setSelectedOrder(null);
             if (!poolId) return;
             

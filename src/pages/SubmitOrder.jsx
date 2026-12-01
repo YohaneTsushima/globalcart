@@ -39,6 +39,25 @@ const PAYMENT_MODE_MAP = {
   credit_monthly: "credit",
 };
 
+// 后端下发的开关值是字符串（"true"/"false"），必须归一化成布尔再参与判断
+const BOOLEAN_SETTING_KEYS = [
+  "prepay_enabled",
+  "deferred_payment_enabled",
+  "pre_shipment_enabled",
+  "fullpay_once_enabled",
+  "allow_order_split",
+  "allow_order_split_after_warehouse",
+];
+
+function isSwitchOn(value) {
+  if (value === true || value === 1) return true;
+  if (typeof value === "string") {
+    const v = value.trim().toLowerCase();
+    return v === "true" || v === "1" || v === "yes" || v === "on";
+  }
+  return false;
+}
+
 // ────────────────────────────────────────────────────────────────────────────
 
 export default function SubmitOrder() {
@@ -123,6 +142,10 @@ export default function SubmitOrder() {
       Object.entries(data.settings || {}).forEach(([k, v]) => { parsed[k] = v; });
       // 租户级功能开关（SiteSettings），例如 allow_order_split
       Object.entries(data.tenant_settings || {}).forEach(([k, v]) => { parsed[k] = v; });
+      // 后端开关是字符串 "true"/"false"，直接当布尔用会把 "false" 判成真，这里统一归一化
+      BOOLEAN_SETTING_KEYS.forEach((k) => {
+        if (k in parsed) parsed[k] = isSwitchOn(parsed[k]);
+      });
       setSettings(parsed);
       // 兼容老版本后端：没有下发 tenant_settings 时才单独补查拆单开关
       if (parsed.allow_order_split === undefined) {
@@ -135,7 +158,7 @@ export default function SubmitOrder() {
           }
         }).catch(() => {});
       }
-      const prepayOn = parsed.prepay_enabled;
+      const prepayOn = isSwitchOn(parsed.prepay_enabled);
       setPaymentMode(prepayOn ? "prepay" : "fullpay");
       setUserCredit(r?.data?.user_credit || null);
       timer.done('data ready');

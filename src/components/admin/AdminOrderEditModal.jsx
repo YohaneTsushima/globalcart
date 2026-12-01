@@ -40,6 +40,21 @@ const ALL_STATUSES = [
   { v: "cancelled", l: "已取消" },
 ];
 
+// 与用户端 OrderDetailPanel 保持一致：支付方式中文名
+const PAYMENT_METHOD_LABELS = {
+  alipay: "支付宝", wechatpay: "微信支付", paypay: "PayPay",
+  paypal: "PayPal", credit_card: "信用卡", bank_transfer: "银行转账", other: "其他",
+};
+
+// 金额展示：JPY 取整 + 后缀，其它币种保留两位
+function formatMoney(amount, currency) {
+  if (amount === null || amount === undefined || amount === "") return "-";
+  const num = Number(amount);
+  if (!Number.isFinite(num) || num === 0) return currency === "JPY" || !currency ? "-" : `${currency} 0`;
+  if (!currency || currency === "JPY") return `${Math.round(num).toLocaleString()} JPY`;
+  return `${currency} ${num % 1 === 0 ? num : num.toFixed(2)}`;
+}
+
 // 商品链接按「单独成行的 ---」分组；每组会成为一张订单
 function splitProductLink(text) {
   if (!text) return [];
@@ -491,41 +506,39 @@ export default function AdminOrderEditModal({ order, initialItemSizeTemplates, o
           {/* ───────── ACTIONS TAB ───────── */}
           {tab === "actions" && (
             <div className="space-y-4">
-              {/* Order info summary */}
-              <div className="grid grid-cols-2 gap-2 text-xs">
-                {order.estimated_jpy > 0 && (
-                  <div className="bg-gray-50 rounded-lg p-2.5">
-                    <div className="text-gray-400">日元报价</div>
-                    <div className="font-medium">¥{order.estimated_jpy?.toLocaleString()}</div>
+              {/* 概览卡片：与用户端 OrderDetailPanel 保持一致 */}
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                <div className="bg-blue-50 border border-blue-100 rounded-lg p-3">
+                  <div className="text-xs text-blue-600 mb-1">日元货款</div>
+                  <div className="text-lg font-bold text-blue-700">
+                    {formatMoney(order.estimated_jpy, "JPY")}
                   </div>
-                )}
-                {order.prepayment_amount > 0 && (
-                  <div className="bg-gray-50 rounded-lg p-2.5">
-                    <div className="text-gray-400">预付款</div>
-                    <div className="font-medium">{cur === "JPY" ? `${Math.round(order.prepayment_amount).toLocaleString()} yen` : (() => { const num = parseFloat(order.prepayment_amount); const d = num % 1 === 0 ? String(num) : String(parseFloat(num.toFixed(2))); return `${cur} ${d}`; })()}</div>
-                  </div>
-                )}
-                {order.paid_amount > 0 && (
-                  <div className="bg-green-50 rounded-lg p-2.5">
-                    <div className="text-gray-400">已付金额</div>
-                    <div className="font-medium text-green-700">{cur === "JPY" ? `${Math.round(order.paid_amount).toLocaleString()} yen` : (() => { const num = parseFloat(order.paid_amount); const d = num % 1 === 0 ? String(num) : String(parseFloat(num.toFixed(2))); return `${cur} ${d}`; })()}</div>
-                  </div>
-                )}
-                {order.balance_credit > 0 && (
-                  <div className="bg-blue-50 rounded-lg p-2.5">
-                    <div className="text-gray-400">余额</div>
-                    <div className="font-medium text-blue-700">{cur === "JPY" ? `${Math.round(order.balance_credit).toLocaleString()} yen` : (() => { const num = parseFloat(order.balance_credit); const d = num % 1 === 0 ? String(num) : String(parseFloat(num.toFixed(2))); return `${cur} ${d}`; })()}</div>
-                  </div>
-                )}
-              </div>
-
-              {/* Payment method */}
-              {order.payment_method && (
-                <div className="bg-gray-50 rounded-lg p-2.5 text-xs">
-                  <div className="text-gray-400">付款方式</div>
-                  <div className="font-medium">{{ alipay: "支付宝", wechatpay: "微信支付", paypay: "PayPay", paypal: "PayPal", credit_card: "信用卡", bank_transfer: "银行转账", other: "其他" }[order.payment_method] || order.payment_method}</div>
                 </div>
-              )}
+                <div className="bg-green-50 border border-green-100 rounded-lg p-3">
+                  <div className="text-xs text-green-600 mb-1">已付金额</div>
+                  <div className="text-lg font-bold text-green-700">
+                    {formatMoney(order.paid_amount, order.payment_currency)}
+                  </div>
+                </div>
+                <div className="bg-purple-50 border border-purple-100 rounded-lg p-3">
+                  <div className="text-xs text-purple-600 mb-1">
+                    {order.payment_mode === "fullpay_once" ? "日元货款总额" : "预付款"}
+                  </div>
+                  <div className="text-lg font-bold text-purple-700">
+                    {order.payment_mode === "fullpay_once"
+                      ? formatMoney(order.full_payment_amount, "JPY")
+                      : formatMoney(order.prepayment_amount_jpy, "JPY")}
+                  </div>
+                </div>
+                <div className="bg-orange-50 border border-orange-100 rounded-lg p-3">
+                  <div className="text-xs text-orange-600 mb-1">支付方式</div>
+                  <div className="text-sm font-bold text-orange-700">
+                    {order.order_status === "payment_pending"
+                      ? "-"
+                      : PAYMENT_METHOD_LABELS[order.payment_method] || order.payment_method || "-"}
+                  </div>
+                </div>
+              </div>
 
               {/* All uploaded images */}
               {(order.product_image_url || order.payment_proof_url || order.purchase_screenshot_url || order.storage_image) && (

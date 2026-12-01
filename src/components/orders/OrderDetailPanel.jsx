@@ -4,7 +4,7 @@
  * 参考票务订单详情面板布局设计
  */
 import { useState, useEffect } from "react";
-import { X, ShoppingBag, Package, CreditCard, FileText, Image as ImageIcon, Pencil, Check, ExternalLink, AlertTriangle } from "lucide-react";
+import { X, ShoppingBag, Package, CreditCard, FileText, Image as ImageIcon, Pencil, Check, ExternalLink, AlertTriangle, Settings } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { ImageWithViewer } from "@/components/common/ImageViewer";
@@ -64,7 +64,7 @@ const PAYMENT_METHOD_LABELS = {
   other: "其他",
 };
 
-export default function OrderDetailPanel({ orderId, onClose, onRefresh, currentUser, allowSplitAfterWarehouse = false }) {
+export default function OrderDetailPanel({ orderId, onClose, onRefresh, currentUser, allowSplitAfterWarehouse = false, onAdminEdit }) {
   const [activeTab, setActiveTab] = useState("overview");
   const { user: authUser } = useAuth();
   const { can } = usePermissions();
@@ -201,9 +201,17 @@ export default function OrderDetailPanel({ orderId, onClose, onRefresh, currentU
               {order.user_name} · {order.user_email} · ×{order.quantity}
             </p>
           </div>
-          <button onClick={onClose} className="ml-3 p-1 hover:bg-gray-100 rounded">
-            <X className="w-5 h-5 text-gray-500" />
-          </button>
+          <div className="ml-3 flex items-center gap-2 shrink-0">
+            {isAdmin && onAdminEdit && (
+              <Button size="sm" variant="outline" className="h-8 text-xs" onClick={onAdminEdit}>
+                <Settings className="w-3.5 h-3.5 mr-1" />
+                管理员操作
+              </Button>
+            )}
+            <button onClick={onClose} className="p-1 hover:bg-gray-100 rounded">
+              <X className="w-5 h-5 text-gray-500" />
+            </button>
+          </div>
         </div>
 
         {/* Tabs */}
