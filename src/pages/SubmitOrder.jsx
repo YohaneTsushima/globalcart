@@ -1,5 +1,4 @@
 import { useState, useEffect } from "react";
-import { parseNaturalPrice } from "@/lib/naturalNumber";
 import { detectPrimaryStoreTagResult } from "@/lib/onlineStoreTag";
 import { base44 } from "@/api/base44Client";
 import { useCurrentUser } from "@/hooks/useCurrentUser";
@@ -7,7 +6,7 @@ import { useAuth } from "@/lib/AuthContext";
 import { timePage } from "@/lib/timing";
 import { useNavigate } from "react-router-dom";
 import { createPageUrl } from "@/utils";
-import { ShoppingBag, Info, Upload, Plus, X, HelpCircle, AlertTriangle, Lock, Truck, ChevronDown } from "lucide-react";
+import { ShoppingBag, Info, Plus, X, HelpCircle, AlertTriangle, Lock, Truck, ChevronDown, Scissors, Star } from "lucide-react";
 import { usePermissions } from "@/hooks/usePermissions";
 import FeeCalculator from "@/components/orders/FeeCalculator";
 import PaymentSection from "@/components/orders/PaymentSection";
@@ -16,6 +15,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
+import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import ConfirmDialog from "@/components/common/ConfirmDialog";
@@ -27,6 +27,37 @@ import { t, getLocale } from "@/lib/i18n";
 // Default prepay rate fallback
 const DEFAULT_PREPAY_RATE = 0.80;
 
+// 拆单序号（一、二、三……）
+const CN_NUMBERS = ["一", "二", "三", "四", "五", "六", "七", "八", "九", "十"];
+
+// 前端 paymentMode → 后端 payment_mode；记账的周结/月结统一走后端 credit 分支
+const PAYMENT_MODE_MAP = {
+  prepay: "prepay",
+  fullpay: "fullpay_once",
+  deferred: "deferred",
+  credit_weekly: "credit",
+  credit_monthly: "credit",
+};
+
+// 后端下发的开关值是字符串（"true"/"false"），必须归一化成布尔再参与判断
+const BOOLEAN_SETTING_KEYS = [
+  "prepay_enabled",
+  "deferred_payment_enabled",
+  "pre_shipment_enabled",
+  "fullpay_once_enabled",
+  "allow_order_split",
+  "allow_order_split_after_warehouse",
+];
+
+function isSwitchOn(value) {
+  if (value === true || value === 1) return true;
+  if (typeof value === "string") {
+    const v = value.trim().toLowerCase();
+    return v === "true" || v === "1" || v === "yes" || v === "on";
+  }
+  return false;
+}
+
 // ────────────────────────────────────────────────────────────────────────────
 
 export default function SubmitOrder() {
@@ -36,17 +67,22 @@ export default function SubmitOrder() {
   const { can } = usePermissions();
   const locale = getLocale();
   const canSubmitOrder = can("order:submit_purchase_request");
+  // 拆单权限（order:submit_split_request）。
+  // 目前拆单按钮只按租户开关 allow_order_split 显示；后续如果要「开关开启 + 该用户有权限」才显示，
+  // 把按钮条件改成 `allowOrderSplit && canSplitOrder` 即可，这里先保留变量。
   const canSplitOrder = can("order:submit_split_request");
   const canSelectOrderAddons = can("addon:select_order_value_added_services");
   const canPrePay = can("payment:pre_pay");
   const canFullPay = can("payment:pay_full_amount");
-  const canDeferredPay = can("payment:deferred_pay");
-  const canApplyCredit = can("payment:apply_credit");
   const [rates, setRates] = useState(null);
   const [settings, setSettings] = useState({});
   const [activeRule, setActiveRule] = useState(null);
   const [productUrls, setProductUrls] = useState([""]);
   const [urlMode, setUrlMode] = useState("multi");
+  // 拆单：分割线条数（0 = 1 单，1 = 2 单，2 = 3 单……）
+  const [splitIndex, setSplitIndex] = useState(0);
+  // 商品链接实时识别的商城标签（仅用于输入框下方预览）
+  const [urlTagPreview, setUrlTagPreview] = useState(null);
   const [addonOptions, setAddonOptions] = useState([]);
   const [selectedAddons, setSelectedAddons] = useState([]);
   const [addonCustomFees, setAddonCustomFees] = useState({});
@@ -104,10 +140,27 @@ export default function SubmitOrder() {
       setActiveRule(data.active_rule || null);
       const parsed = {};
       Object.entries(data.settings || {}).forEach(([k, v]) => { parsed[k] = v; });
+      // 租户级功能开关（SiteSettings），例如 allow_order_split
+      Object.entries(data.tenant_settings || {}).forEach(([k, v]) => { parsed[k] = v; });
+      // 后端开关是字符串 "true"/"false"，直接当布尔用会把 "false" 判成真，这里统一归一化
+      BOOLEAN_SETTING_KEYS.forEach((k) => {
+        if (k in parsed) parsed[k] = isSwitchOn(parsed[k]);
+      });
       setSettings(parsed);
-      const prepayOn = parsed.prepay_enabled;
+      // 兼容老版本后端：没有下发 tenant_settings 时才单独补查拆单开关
+      if (parsed.allow_order_split === undefined) {
+        base44.functions.invoke('mutateTenantEntity/SiteSettings/list', {
+          entity: 'SiteSettings', action: 'list', filter: { key: 'allow_order_split' },
+        }).then((res) => {
+          const rows = Array.isArray(res?.data) ? res.data : [];
+          if (rows[0]?.value !== undefined) {
+            setSettings((prev) => ({ ...prev, allow_order_split: rows[0].value }));
+          }
+        }).catch(() => {});
+      }
+      const prepayOn = isSwitchOn(parsed.prepay_enabled);
       setPaymentMode(prepayOn ? "prepay" : "fullpay");
-      setUserCredit(null);
+      setUserCredit(r?.data?.user_credit || null);
       timer.done('data ready');
 
       setPaymentMethods(r?.data?.payment_methods || []);
@@ -206,6 +259,24 @@ export default function SubmitOrder() {
 
   useEffect(() => { if (form.estimated_jpy) calculate(); }, [form.estimated_jpy, selectedAddons, addonCustomFees, settings, activeRule]);
 
+  // 商品链接变化时实时识别商城标签（防抖，只做展示，不影响提交逻辑）
+  useEffect(() => {
+    const urlsText = urlMode === "textarea"
+      ? (productUrls[0] || "").split("\n").map((s) => s.trim()).filter(Boolean).join("\n")
+      : productUrls.filter((u) => u.trim()).join("\n");
+    if (!urlsText.trim()) {
+      setUrlTagPreview(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      detectPrimaryStoreTagResult(urlsText)
+        .then((result) => { if (!cancelled) setUrlTagPreview(result); })
+        .catch(() => { if (!cancelled) setUrlTagPreview(null); });
+    }, 400);
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [productUrls, urlMode]);
+
   const deleteImageByUrl = async (imageUrl, path = "submitOrder") => {
     if (!imageUrl) return;
     try {
@@ -256,6 +327,16 @@ export default function SubmitOrder() {
 
   const addUrl = () => setProductUrls((prev) => [...prev, ""]);
   const removeUrl = (idx) => setProductUrls((prev) => prev.filter((_, i) => i !== idx));
+
+  // ── 拆单 ──
+  // splitIndex = 分割线条数：0 → 1 单，1 → 2 单，2 → 3 单……
+  const splitOrderCount = splitIndex + 1;
+  const splitTotalAmount = parseFloat(form.estimated_jpy) || 0;
+  const splitBaseAmount = Math.floor(splitTotalAmount / splitOrderCount);
+  const splitPreview = Array.from({ length: splitOrderCount }, (_, i) => ({
+    name: `${(form.order_name || "订单").trim()} 之${CN_NUMBERS[i] || (i + 1)}`,
+    amount: i === 0 ? splitTotalAmount - splitBaseAmount * (splitOrderCount - 1) : splitBaseAmount,
+  }));
   const toggleAddon = (id) => {
     setSelectedAddons((prev) => prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]);
     // Clear error when toggling off
@@ -334,7 +415,30 @@ export default function SubmitOrder() {
       productUrls.filter((u) => u.trim()).join("\n");
     
     const isCredit = paymentMode === "credit_weekly" || paymentMode === "credit_monthly";
-    const isDeferred = paymentMode === "deferred";
+
+    // 记账下单：额度不足时直接拦下（后端会再校验一次），不降级成后付款
+    if (isCredit) {
+      if (!userCredit?.credit_enabled) {
+        toast.error("当前账号未开启记账，请选择其他付款方式");
+        return;
+      }
+      const available = Math.max(0, Number(userCredit.credit_balance_jpy || 0));
+      const totalJpy = calculated ? Number(calculated.totalJpy) || 0 : 0;
+      if (totalJpy > available) {
+        toast.error(`记账可用额度不足（可用 ¥${available.toLocaleString()}），请选择其他付款方式`);
+        return;
+      }
+    }
+
+    // 拆单校验：每个订单至少要有 1 日元货款
+    if (splitIndex > 0) {
+      const totalForSplit = parseFloat(form.estimated_jpy) || 0;
+      if (totalForSplit < splitIndex + 1) {
+        toast.error(`货款太少，无法拆分为 ${splitIndex + 1} 个订单`);
+        return;
+      }
+    }
+
     const tagResult = await detectPrimaryStoreTagResult(urlsText);
 
     // 根据付款模式决定预付金额
@@ -348,7 +452,7 @@ export default function SubmitOrder() {
     // credit → 0
 
     // paymentMode → payment_mode 映射
-    const paymentModeMap = { prepay: "prepay", fullpay: "fullpay_once", deferred: "deferred", credit_weekly: "credit", credit_monthly: "credit" };
+    const paymentModeMap = PAYMENT_MODE_MAP;
     
     // 获取用户选择的付款方式和对应货币
     const selectedCurrency = paymentMethod?.payment_currency || "";
@@ -379,7 +483,7 @@ export default function SubmitOrder() {
             credit_cycle: isCredit ? (paymentMode === "credit_weekly" ? "weekly" : "monthly") : null,
             order_status: isCredit ? "paid" : "payment_pending",
             payment_status: isCredit ? "paid" : "awaiting_payment",
-            payment_config_id: paymentMethod.id,
+            payment_config_id: paymentMethod?.id || null,
             user_note: form.user_note || "",
             payment_rate_jpy_cny: selectedCurrency === 'CNY' ? (rates?.jpy_cny || null) : null,
             notice_key: 'order_created',
@@ -391,6 +495,8 @@ export default function SubmitOrder() {
                 return addon?.is_user_customizable && addonCustomFees[id] !== undefined && !addonFeeErrors[id];
               })
               .map(id => ({ id, fee: addonCustomFees[id] })),
+            // 拆单：分割线条数，0 = 1 单，1 = 2 单，2 = 3 单……
+            split_index: splitIndex,
             show_prompt: !dontShowAgain
       };
       // 判断是否需要弹窗确认
@@ -518,9 +624,10 @@ export default function SubmitOrder() {
         payment_method: paymentMethod?.provider_key || paymentMethod?.method_name,
         online_store_tag: tagResult.tag_label,
         online_store_tag_color: tagResult.tag_color,
-        payment_mode: paymentMode || "prepay",
-        order_status: "payment_pending",
-        payment_status: "awaiting_payment",
+        payment_mode: PAYMENT_MODE_MAP[paymentMode] || "prepay",
+        credit_cycle: paymentMode === "credit_weekly" ? "weekly" : paymentMode === "credit_monthly" ? "monthly" : null,
+        order_status: PAYMENT_MODE_MAP[paymentMode] === "credit" ? "paid" : "payment_pending",
+        payment_status: PAYMENT_MODE_MAP[paymentMode] === "credit" ? "paid" : "awaiting_payment",
         user_note: form.user_note || "",
         note_image_url: form.note_image_url || "",
         selected_addon_ids: selectedAddons,
@@ -540,16 +647,17 @@ export default function SubmitOrder() {
           .map(id => ({ id, fee: addonCustomFees[id] })),
       };
 
-      await base44.functions.invoke('createTenantOrder', payload);
+      const res = await base44.functions.invoke('order/info/createTenantOrder', payload);
       setSubmitting(false);
-      
+
       if (res.data?.error) {
         toast.error(t('提交失败：', locale) + res.data.error);
         return;
       }
-      
-      if (res.data?.order) {
-        navigate(createPageUrl(`PreShipmentForm`, { order_id: res.data.order.id }));
+
+      if (res.data?.id) {
+        // createPageUrl 只接受页面名，查询参数必须自己拼（否则预出货页拿不到 order_id 会一直「加载中」）
+        navigate(`${createPageUrl("PreShipmentForm")}?order_id=${res.data.id}`);
       } else {
         toast.error(t('订单创建失败：服务器未返回订单信息', locale));
       }
@@ -559,6 +667,20 @@ export default function SubmitOrder() {
       setSubmitting(false);
     }
   };
+
+  // 记账可用额度是否不够：不够时提交按钮置灰（后端 applyCreditBilling 还会再校验一次）
+  // 开启预付款时按预付款金额（如 80%）占用额度，与后端 creditAmountOf 口径一致
+  const isCreditMode = paymentMode === "credit_weekly" || paymentMode === "credit_monthly";
+  const creditAvailableJpy = Math.max(0, Number(userCredit?.credit_balance_jpy || 0));
+  const creditBillingJpy = settings.prepay_enabled
+    ? Number(calculated?.prepayJpy || 0)
+    : Number(calculated?.totalJpy || 0);
+  const creditInsufficient = isCreditMode && creditBillingJpy > creditAvailableJpy;
+
+  // 预付款是「付款时机」的一种，只有当前选的是预付款时才引导走预出货；
+  // 后付款不需要当下付款，不显示预出货入口（预出货会强制官方拼邮 + 预付运费，与后付款语义冲突）
+  const isPrepayMode = !!settings.prepay_enabled && paymentMode === "prepay";
+  const needsPayMethodNow = !isCreditMode && paymentMode !== "deferred";
 
   return (
     <div className="max-w-8xl mx-auto space-y-6">
@@ -608,22 +730,24 @@ export default function SubmitOrder() {
                     </div>
                   </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (urlMode === "multi") {
-                      setUrlMode("textarea");
-                      setProductUrls([productUrls.filter((u) => u.trim()).join("\n")]);
-                    } else {
-                      setUrlMode("multi");
-                      const lines = (productUrls[0] || "").split("\n").map((s) => s.trim()).filter(Boolean);
-                      setProductUrls(lines.length > 0 ? lines : [""]);
-                    }
-                  }}
-                  className="text-xs text-blue-500 hover:text-blue-700 font-medium"
-                >
-                  {urlMode === "multi" ? t("切换文本框", locale) : t("切换分行", locale)}
-                </button>
+                <div className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (urlMode === "multi") {
+                        setUrlMode("textarea");
+                        setProductUrls([productUrls.filter((u) => u.trim()).join("\n")]);
+                      } else {
+                        setUrlMode("multi");
+                        const lines = (productUrls[0] || "").split("\n").map((s) => s.trim()).filter(Boolean);
+                        setProductUrls(lines.length > 0 ? lines : [""]);
+                      }
+                    }}
+                    className="text-xs text-blue-500 hover:text-blue-700 font-medium"
+                  >
+                    {urlMode === "multi" ? t("切换文本框", locale) : t("切换分行", locale)}
+                  </button>
+                </div>
               </div>
 
               {urlMode === "textarea" ? (
@@ -661,15 +785,34 @@ export default function SubmitOrder() {
                   ))}
                 </div>
               )}
+              {urlTagPreview && (
+                <div className="mt-1.5 flex items-center gap-1.5">
+                  <span className="text-xs text-gray-400">{t("识别为", locale)}：</span>
+                  <Badge className={`text-xs ${urlTagPreview.tag_color}`}>{urlTagPreview.tag_label}</Badge>
+                </div>
+              )}
               <p className="text-xs text-gray-400 mt-1.5">{t("Shift+Enter 添加下一条", locale)}</p>
             </div>
 
             {/* 订单名称和价格 - 并排显示 */}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               <div>
-                <Label className="text-sm font-medium">
-                  <span className="text-red-500">*</span> {t("订单名称", locale)}
-                </Label>
+                <div className="flex items-center justify-between">
+                  <Label className="text-sm font-medium">
+                    <span className="text-red-500">*</span> {t("订单名称", locale)}
+                  </Label>
+                  {['true', '1'].includes(String(settings.allow_order_split || '').toLowerCase()) && (
+                    <button
+                      type="button"
+                      onClick={() => setSplitIndex((n) => Math.min(n + 1, 9))}
+                      title="拆成多个订单：点一次加一条分割线（1 条 = 2 单，2 条 = 3 单）"
+                      className="text-xs text-indigo-500 hover:text-indigo-700 font-medium flex items-center gap-1"
+                    >
+                      <Scissors className="w-3.5 h-3.5" />
+                      拆单{splitIndex > 0 ? `（${splitOrderCount} 单）` : ""}
+                    </button>
+                  )}
+                </div>
                 <Input
                   placeholder={t("方便辨认的名字（必填）", locale)}
                   required
@@ -697,6 +840,54 @@ export default function SubmitOrder() {
               </div>
             </div>
 
+            {/* 拆单预览：分割线 + 自动命名的多个订单 */}
+            {splitIndex > 0 && (
+              <div className="rounded-lg border border-indigo-200 bg-indigo-50/60 p-3 space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-medium text-indigo-700">
+                    将创建 {splitOrderCount} 个订单，货款合计 ¥{splitTotalAmount.toLocaleString()} 平分
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setSplitIndex(0)}
+                    className="text-[11px] text-gray-400 hover:text-gray-600 underline"
+                  >
+                    取消拆单
+                  </button>
+                </div>
+                {splitPreview.map((item, i) => (
+                  <div key={i}>
+                    {i > 0 && (
+                      <div className="flex items-center gap-2 py-1.5">
+                        <span className="flex-1 border-t-2 border-dashed border-indigo-300" />
+                        <span className="text-[11px] text-indigo-500 whitespace-nowrap">拆单分割线</span>
+                        <span className="flex-1 border-t-2 border-dashed border-indigo-300" />
+                        {i === splitPreview.length - 1 && (
+                          <button
+                            type="button"
+                            onClick={() => setSplitIndex((n) => Math.max(0, n - 1))}
+                            className="text-gray-400 hover:text-red-500"
+                            title="删除该分割线"
+                          >
+                            <X className="w-4 h-4" />
+                          </button>
+                        )}
+                      </div>
+                    )}
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="text-gray-700">
+                        第 {i + 1} 单：<span className="font-medium">{item.name}</span>
+                      </span>
+                      <span className="font-mono text-gray-600">¥{item.amount.toLocaleString()}</span>
+                    </div>
+                  </div>
+                ))}
+                <p className="text-[11px] text-indigo-400">
+                  货款平均分到每个订单，除不尽的余数补到第 1 单；付款仍在第 1 单支付，子订单共用该付款记录
+                </p>
+              </div>
+            )}
+
             <div style={{ display: 'none' }}>
               <Label className="text-sm font-medium">{t("商品描述 / 规格", locale)}</Label>
               <Textarea 
@@ -708,24 +899,34 @@ export default function SubmitOrder() {
               />
             </div>
 
-            {/* 增值服务 - 可折叠 */}
+            {/* 增值服务 - 高亮可折叠（与通知发货弹窗保持一致的视觉） */}
             {(pageDataLoading || addonOptions.length > 0) && canSelectOrderAddons && (
               <Collapsible open={addonsOpen} onOpenChange={setAddonsOpen}>
-                <div className="border-t border-gray-100 pt-3">
+                <div>
                   <CollapsibleTrigger asChild>
-                    <button type="button" className="flex items-center justify-between w-full mb-2 group">
-                      <div className="flex items-center gap-2">
-                        <Label className="text-sm font-medium cursor-pointer">{t("增值服务（可选）", locale)}</Label>
-                        {!pageDataLoading && selectedAddons.length > 0 && (
-                          <span className="inline-flex items-center justify-center h-5 min-w-5 px-1.5 rounded-full bg-red-500 text-white text-xs font-medium">
-                            {selectedAddons.length}
+                    <button
+                      type="button"
+                      className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg border text-sm transition-colors ${
+                        selectedAddons.length > 0
+                          ? "border-yellow-400 bg-yellow-50 hover:bg-yellow-100"
+                          : "border-gray-200 bg-white hover:border-blue-300 hover:bg-gray-50"
+                      }`}
+                    >
+                      <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                        <Star className="w-4 h-4 text-yellow-500 flex-shrink-0" />
+                        <span className="font-medium text-gray-800">{t("增值服务（可选）", locale)}</span>
+                        {!pageDataLoading && selectedAddons.length > 0 ? (
+                          <span className="inline-flex items-center px-1.5 py-0.5 rounded-full bg-yellow-200 text-yellow-800 border border-yellow-300 text-[11px] font-medium">
+                            已选 {selectedAddons.length} 项
                           </span>
+                        ) : (
+                          <span className="text-xs text-gray-400">如加固包装、拍照验货，按需勾选</span>
                         )}
                       </div>
-                      <ChevronDown className={`w-4 h-4 text-gray-400 transition-transform ${addonsOpen ? 'rotate-180' : ''}`} />
+                      <ChevronDown className={`w-4 h-4 text-gray-400 flex-shrink-0 transition-transform ${addonsOpen ? 'rotate-180' : ''}`} />
                     </button>
                   </CollapsibleTrigger>
-                  <CollapsibleContent>
+                  <CollapsibleContent className="mt-2">
                     {pageDataLoading ? (
                       <div className="space-y-2">
                         {[1, 2, 3].map(i => (
@@ -833,7 +1034,7 @@ export default function SubmitOrder() {
         </CardHeader>
         <CardContent className="space-y-5 pt-4">
         {/* 费用估算 - 智能显示 */}
-        <FeeCalculator calculated={calculated} settings={settings} />
+        <FeeCalculator calculated={calculated} settings={settings} paymentMode={paymentMode} />
 
         {/* 付款方式 */}
         {pageDataLoading ? (
@@ -854,8 +1055,6 @@ export default function SubmitOrder() {
           settings={settings}
           canPrePay={canPrePay}
           canFullPay={canFullPay}
-          canDeferredPay={canDeferredPay}
-          canApplyCredit={canApplyCredit}
           userCredit={userCredit}
           calculated={calculated}
         />
@@ -864,12 +1063,12 @@ export default function SubmitOrder() {
         {/* 提交按钮 */}
         {canSubmitOrder && (
           <div className="space-y-2">
-            {settings.pre_shipment_enabled && (
+            {settings.pre_shipment_enabled && paymentMode !== "deferred" && (
             <Button
               type="button"
               variant="outline"
               className="w-full border-purple-300 text-purple-700 hover:bg-purple-50"
-              disabled={submitting || !form.order_name || !form.estimated_jpy || !paymentMethod || !(productUrls.some(u => u.trim()))}
+              disabled={submitting || !form.order_name || !form.estimated_jpy || (needsPayMethodNow && !paymentMethod) || creditInsufficient || !(productUrls.some(u => u.trim()))}
               onClick={handlePreShipmentSubmit}
             >
               <Truck className="w-4 h-4 mr-2" />
@@ -878,7 +1077,7 @@ export default function SubmitOrder() {
             )}
             <Button
               type="submit"
-              disabled={submitting || !form.order_name || !form.estimated_jpy || !paymentMethod || !(productUrls.some(u => u.trim()))}
+              disabled={submitting || isPrepayMode || !form.order_name || !form.estimated_jpy || (needsPayMethodNow && !paymentMethod) || creditInsufficient || !(productUrls.some(u => u.trim()))}
               className="w-full bg-red-600 hover:bg-red-700"
             >
               <ShoppingBag className="w-4 h-4 mr-2" />
@@ -887,6 +1086,11 @@ export default function SubmitOrder() {
                 paymentMode === "deferred" ? t("提交需求（后付款）", locale) : t("提交并前往付款", locale)
               )}
             </Button>
+            {isPrepayMode && (
+              <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                已开启预付款：请点上方「填写预出货信息」提交，货款与预估运费一并支付。
+              </p>
+            )}
           </div>
         )}
         {!canSubmitOrder && (

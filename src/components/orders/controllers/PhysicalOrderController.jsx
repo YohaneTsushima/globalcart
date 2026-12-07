@@ -8,13 +8,12 @@
  * - 数据过滤规则
  */
 
-import { Package } from "lucide-react";
+import { Package, CreditCard, Truck } from "lucide-react";
 import { getStatusLabel, getStatusColor } from "@/lib/orderStatus";
 import { ImageWithViewer } from "@/components/common/ImageViewer";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
-import PreShipmentBadge from "@/components/admin/PreShipmentBadge";
+import StorageStatusBadge from "@/components/orders/StorageStatusBadge";
 import { matchStoreTagResult } from "@/lib/onlineStoreTag";
 import { t, getLocale } from "@/lib/i18n";
 
@@ -78,8 +77,9 @@ export const PhysicalOrderController = {
 
     switch (col.key) {
       case "order_number": {
-        const isSplitPending = order.has_split_marker && !order.parent_order_id && order.split_index !== -1;
-        return <span className="font-mono text-xs text-gray-500">{order.order_number ? `${order.order_number}${isSplitPending ? " - 00" : ""}` : "-"}</span>;
+        // 拆单后的主订单展示为 -00（子订单号本身带 -01/-02…）
+        const isSplitParent = order.has_split_marker && !order.parent_order_id && order.split_index === 0;
+        return <span className="font-mono text-xs text-gray-500">{order.order_number ? `${order.order_number}${isSplitParent ? " - 00" : ""}` : "-"}</span>;
       }
       case "user_name": {
         const profile = userAvatars?.[order.user_email] || {};
@@ -143,6 +143,25 @@ export const PhysicalOrderController = {
             {order.order_status === "shipping_fee_pending" && (
               <Badge className="text-xs bg-orange-100 text-orange-700 w-fit">待付运费</Badge>
             )}
+            {/* 付款方式标记：与买家端 MyOrders 状态列保持一致 */}
+            {String(order.payment_mode || "").startsWith("credit") && (
+              <span className="inline-flex items-center gap-1 text-[10px] bg-indigo-50 text-indigo-700 border border-indigo-200 px-1.5 py-0.5 rounded-full font-medium whitespace-nowrap w-fit">
+                <CreditCard className="w-2.5 h-2.5" />
+                {order.payment_mode === "credit_weekly" ? "记账 · 周结" : "记账 · 月结"}
+              </span>
+            )}
+            {(order.payment_mode === "prepay" || String(order.payment_mode || "").startsWith("credit")) &&
+              Number(order.prepayment_amount_jpy || 0) > 0 && (
+                <span className="inline-flex items-center gap-1 text-[10px] bg-sky-50 text-sky-700 border border-sky-200 px-1.5 py-0.5 rounded-full font-medium whitespace-nowrap w-fit">
+                  <CreditCard className="w-2.5 h-2.5" />预付款
+                </span>
+              )}
+            {(order.payment_mode === "deferred" || order.payment_status === "deferred") && (
+              <span className="inline-flex items-center gap-1 text-[10px] bg-amber-50 text-amber-700 border border-amber-200 px-1.5 py-0.5 rounded-full font-medium whitespace-nowrap w-fit">
+                <Truck className="w-2.5 h-2.5" />后付款 · 运费时结清
+              </span>
+            )}
+            <StorageStatusBadge status={order.storage_status} feeAccrued={order.storage_fee_accrued} className="w-fit" />
           </div>
         );
       

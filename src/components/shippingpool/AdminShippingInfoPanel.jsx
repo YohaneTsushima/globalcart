@@ -9,6 +9,7 @@
  */
 import { useState, useMemo, useEffect, useRef } from "react";
 import { shippingPoolApi } from "@/lib/tenantApi";
+import { base44 } from "@/api/base44Client";
 import { toast } from "sonner";
 import { persistentToastError } from "@/lib/toastUtils.jsx";
 import { Button } from "@/components/ui/button";
@@ -100,6 +101,25 @@ function PaymentProofImage({ url }) {
       )}
     </>
   );
+}
+
+/**
+ * 把仓储超期费并入「该用户自己的」费用明细（不平摊，谁的东西向谁收）。
+ * 后端发布费用时也会算一次；这里用于前端实时预览与调整弹窗保持一致。
+ */
+function withStorageFees(breakdowns, storageFeeByEmail) {
+  const entries = Object.entries(storageFeeByEmail || {});
+  if (!entries.length || !Array.isArray(breakdowns)) return breakdowns;
+  return breakdowns.map(userFee => {
+    const extra = Number(storageFeeByEmail?.[userFee.user_email] || 0);
+    if (!extra) return userFee;
+    return {
+      ...userFee,
+      items: [...(userFee.items || []), { label: "仓储超期费", amount_jpy: extra, is_addon: false }],
+      personal_total_jpy: (userFee.personal_total_jpy || 0) + extra,
+      total_jpy: (userFee.total_jpy || 0) + extra,
+    };
+  });
 }
 
 export default function AdminShippingInfoPanel({
@@ -291,6 +311,9 @@ export default function AdminShippingInfoPanel({
   const [finalWeightG, setFinalWeightG] = useState(pool.final_weight_g || 0);
   const [totalWeightG, setTotalWeightG] = useState(pool.total_weight_g || 0);
   const [shippingFeeJpy, setShippingFeeJpy] = useState(pool.shipping_fee_jpy?.toString() || "");
+  // 官方拼邮池：按费率自动预填国际运费（仅首次，管理员改过就不再覆盖）
+  const [feeSuggest, setFeeSuggest] = useState(null);
+  const feeSuggestAppliedRef = useRef(false);
   const [feeAutoCalced, setFeeAutoCalced] = useState(false);
   const [shippingCalcResult, setShippingCalcResult] = useState(null);
   const [basePackingFee, setBasePackingFee] = useState(() => {
@@ -329,6 +352,22 @@ export default function AdminShippingInfoPanel({
       if (calc) setShippingCalcResult(calc);
     }
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  // 官方拼邮池：按费率算出建议运费；池里还没填过就自动预填，填过则只提示、由管理员决定是否套用
+  useEffect(() => {
+    if (!isOfficialPool || feeSuggestAppliedRef.current) return;
+    if (!initialPool?.id) return;
+    feeSuggestAppliedRef.current = true;
+    shippingPoolApi.officialSuggestFee(initialPool.id)
+      .then((s) => {
+        if (!s || !(Number(s.shipping_fee_jpy) > 0)) return;
+        setFeeSuggest(s);
+        if (!initialPool.shipping_fee_jpy) {
+          setShippingFeeJpy(String(s.shipping_fee_jpy));
+          setFeeAutoCalced(true);
+        }
+      })
+      .catch(() => {});
+  }, [isOfficialPool, initialPool?.id]); // eslint-disable-line react-hooks/exhaustive-deps
   const [adminNote, setAdminNote] = useState(pool.admin_note || "");
   const [adminPackingNote, setAdminPackingNote] = useState(pool.admin_packing_note || "");
   const [actualShippingCostJpy, setActualShippingCostJpy] = useState(pool.actual_international_shipping_cost_jpy?.toString() || "");
@@ -402,10 +441,20 @@ export default function AdminShippingInfoPanel({
   const transitLocation = transitLocations.find(l => l.id === parseInt(pool.transit_location_id)) || null;
   const transitShippingMethod = transitShippingMethods.find(m => m.id === parseInt(pool.transit_shipping_method_id)) || null;
 
+  // 每个用户的仓储超期费（按池汇总，谁的东西向谁收）
+  const [storageFeeByEmail, setStorageFeeByEmail] = useState({});
+  useEffect(() => {
+    const poolId = initialPool?.id;
+    if (!poolId) return;
+    base44.functions.invoke('config/storage/poolFees', { pool_id: poolId })
+      .then(res => setStorageFeeByEmail(res?.data || {}))
+      .catch(() => setStorageFeeByEmail({}));
+  }, [initialPool?.id]);
+
   // Live fee breakdown calculation (includes packing fees, transit fees with currency conversion)
   const feeBreakdowns = useMemo(() => {
     if (orders.length === 0) return [];
-    return calcFeeBreakdownPerUser({
+    const base = calcFeeBreakdownPerUser({
       pool,
       orders,
       shippingFeeJpy: parseFloat(shippingFeeJpy) || 0,
@@ -418,13 +467,14 @@ export default function AdminShippingInfoPanel({
       exchangeRates,
       transitHandlingFeeSplit,
     });
-  }, [orders, shippingFeeJpy, boxPrice, basePackingFee, effectivePackingFeesPerUser, pool.selected_addons, pool.transit_location_id, pool.transit_shipping_method_id, pool.transit_shipping, transitShippingMethods, exchangeRates, transitHandlingFeeSplit]);
+    return withStorageFees(base, storageFeeByEmail);
+  }, [orders, shippingFeeJpy, boxPrice, basePackingFee, effectivePackingFeesPerUser, pool.selected_addons, pool.transit_location_id, pool.transit_shipping_method_id, pool.transit_shipping, transitShippingMethods, exchangeRates, transitHandlingFeeSplit, storageFeeByEmail]);
 
   // Grand total = sum of all users' total_jpy from the live breakdown
   const grandTotalJpy = feeBreakdowns.reduce((s, b) => s + (b.total_jpy || 0), 0);
 
   // 费用调整弹窗的预览：用弹窗里的输入重新算一份 breakdown（不写库）
-  const buildFeePreview = (baseFeeJpy, extrasByEmail) => calcFeeBreakdownPerUser({
+  const buildFeePreview = (baseFeeJpy, extrasByEmail) => withStorageFees(calcFeeBreakdownPerUser({
     pool,
     orders,
     shippingFeeJpy: parseFloat(shippingFeeJpy) || 0,
@@ -440,7 +490,7 @@ export default function AdminShippingInfoPanel({
     transitShippingMethods,
     exchangeRates,
     transitHandlingFeeSplit,
-  });
+  }), storageFeeByEmail);
 
   // Previously notified/paid total = sum of saved fee_breakdown_per_user (the actual amount user was told to pay)
   // Fall back to shipping_fee_jpy only if no breakdown exists (legacy data)
@@ -469,7 +519,7 @@ export default function AdminShippingInfoPanel({
 
   const buildUpdatePayload = () => {
     const btId = boxTemplateId === "none" ? "" : boxTemplateId;
-    const breakdowns = calcFeeBreakdownPerUser({
+    const breakdowns = withStorageFees(calcFeeBreakdownPerUser({
       pool,
       orders,
       shippingFeeJpy: parseFloat(shippingFeeJpy) || 0,
@@ -481,7 +531,7 @@ export default function AdminShippingInfoPanel({
       transitShippingMethods,
       exchangeRates,
       transitHandlingFeeSplit,
-    });
+    }), storageFeeByEmail);
     return {
       tracking_number: trackingNumber,
       box_template_id: btId,
@@ -1053,6 +1103,20 @@ export default function AdminShippingInfoPanel({
                       按{matchedShippingMethod.name || pool.shipping_method}费率{feeAutoCalced ? "（已自动填入）" : `：${feeCurrency} ${calcResult.fee.toLocaleString()}`}
                     </p>
                   )}
+                  {feeSuggest && Number(feeSuggest.shipping_fee_jpy) > 0 && (
+                    <p className="text-xs mt-0.5 text-amber-600">
+                      按官方拼邮费率 ¥{feeSuggest.rate_per_unit}/{feeSuggest.unit_g}g 建议 ¥{Number(feeSuggest.shipping_fee_jpy).toLocaleString()}（
+                      {feeSuggest.source === "method" ? "运输方式设置" : feeSuggest.source === "global" ? "全局设置" : "默认费率"}
+                      ）
+                      {String(feeSuggest.shipping_fee_jpy) !== String(shippingFeeJpy) && (
+                        <button type="button" className="ml-1 underline hover:no-underline"
+                          onClick={() => { setShippingFeeJpy(String(feeSuggest.shipping_fee_jpy)); setFeeAutoCalced(true); }}>
+                          按此填入
+                        </button>
+                      )}
+                      ，可手动修改
+                    </p>
+                  )}
                 </div>
               </div>
             );
@@ -1115,12 +1179,21 @@ export default function AdminShippingInfoPanel({
 
           {/* Fee breakdown preview */}
           {(shippingFeeJpy || boxPrice > 0 || totalPackingFee > 0) && feeBreakdowns.length > 0 && (
-            <details className="group">
-              <summary className="cursor-pointer text-xs text-gray-500 flex items-center justify-between select-none">
-                <span>费用明细{isConsolidation ? "（含平摊运费）" : ""}</span>
-                <ChevronDown className="w-3.5 h-3.5 text-gray-400 transition-transform group-open:rotate-180" />
+            <details className="group rounded-lg border border-gray-200 bg-gray-50">
+              <summary className="cursor-pointer select-none flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-xs font-semibold text-gray-700 hover:bg-gray-100 transition-colors">
+                <span className="flex items-center gap-1.5">
+                  <CreditCard className="w-3.5 h-3.5 text-orange-500" />
+                  费用明细{isConsolidation ? "（含平摊运费）" : ""}
+                </span>
+                <span className="flex items-center gap-1.5 flex-shrink-0">
+                  <span className="text-[11px] font-normal text-gray-400">
+                    <span className="group-open:hidden">展开</span>
+                    <span className="hidden group-open:inline">收起</span>
+                  </span>
+                  <ChevronDown className="w-4 h-4 text-gray-500 transition-transform group-open:rotate-180" />
+                </span>
               </summary>
-              <div className="mt-2">
+              <div className="px-3 pb-3 pt-1">
                 <ShippingFeeBreakdown
                   breakdowns={feeBreakdowns}
                   isConsolidation={isConsolidation}

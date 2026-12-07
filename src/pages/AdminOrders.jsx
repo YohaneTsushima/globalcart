@@ -4,18 +4,18 @@ import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import { Package, Ticket } from "lucide-react";
 import AdminTicketOrders from "@/pages/AdminTicketOrders";
 import { orderRegistry } from "@/lib/orderRegistry";
-import { Search, RefreshCw, Filter, ChevronUp, ChevronDown, ChevronsUpDown, Trash2, AlertCircle, Layers, Send, LayoutList, Archive, ArchiveRestore, Scissors, X, Loader2, Truck, ShoppingCart, CreditCard, PackageCheck, CheckCircle, ClipboardCheck } from "lucide-react";
+import { Search, RefreshCw, Filter, ChevronUp, ChevronDown, ChevronsUpDown, Trash2, AlertCircle, Layers, Send, LayoutList, Archive, ArchiveRestore, Scissors, X, Loader2, Truck, ShoppingCart, CreditCard, PackageCheck, ClipboardCheck } from "lucide-react";
 import DateRangeFilter from "@/components/orders/DateRangeFilter";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Badge } from "@/components/ui/badge";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Checkbox } from "@/components/ui/checkbox";
 import AdminOrderEditModal from "@/components/admin/AdminOrderEditModal";
+import OrderDetailPanel from "@/components/orders/OrderDetailPanel";
+import SplitRequestReviewDialog from "@/components/orders/SplitRequestReviewDialog";
 import PreShipmentBadge from "@/components/admin/PreShipmentBadge";
 import ColumnCustomizer from "@/components/orders/ColumnCustomizer";
 import ShippingPoolDetailModal from "@/components/shippingpool/ShippingPoolDetailModal";
-import { getStatusLabel } from "@/lib/orderStatus";
 import { matchStoreTagResult } from "@/lib/onlineStoreTag";
 import { useCurrentUser } from "@/hooks/useCurrentUser";
 import { usePermissions } from "@/hooks/usePermissions";
@@ -75,6 +75,8 @@ export default function AdminOrders() {
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
   const [selectedOrder, setSelectedOrder] = useState(null);
+  // 点击订单默认打开 OrderDetailPanel（与用户端一致）；此开关再叠一层管理员操作面板
+  const [showAdminEdit, setShowAdminEdit] = useState(false);
   const [selectedIds, setSelectedIds] = useState([]);
   const [bulkStatus, setBulkStatus] = useState("");
   const [bulkUpdating, setBulkUpdating] = useState(false);
@@ -89,6 +91,8 @@ export default function AdminOrders() {
 
   const [itemSizeTemplates, setItemSizeTemplates] = useState([]);
   const [pendingEditRequests, setPendingEditRequests] = useState([]);
+  const [splitRequests, setSplitRequests] = useState([]);
+  const [reviewSplitRequest, setReviewSplitRequest] = useState(null);
   const [userProfileMap, setUserProfileMap] = useState({});
   const [shippingPools, setShippingPools] = useState([]);
   const [shippingMethods, setShippingMethods] = useState([]);
@@ -156,6 +160,14 @@ export default function AdminOrders() {
       setTransitShippingMethods(d.transit_shipping_methods || []);
       setDefaultPackingFeeSingle(d.default_packing_fee_single || 0);
       setDefaultPackingFeeConsolidation(d.default_packing_fee_consolidation || 0);
+
+      // 入库后拆单：待审核申请（用于在订单行上显示审核入口）
+      try {
+        const sr = await base44.functions.invoke('order/split/listPending');
+        setSplitRequests(sr?.data || []);
+      } catch (_) {
+        setSplitRequests([]);
+      }
     } catch (err) {
       console.warn('[AdminOrders] API 请求失败，使用 Mock 数据:', err.message);
       localStorage.removeItem(STORAGE_KEY);
@@ -268,6 +280,26 @@ export default function AdminOrders() {
         return [...prev, { id: id, order_number: orderNumber }];
       }
     });
+  };
+
+  // 整组勾选（拆单组 / 拼邮池组）
+  const toggleGroupSelect = (groupOrders) => {
+    const selectableList = groupOrders.filter(o =>
+      o.order_status !== "shipped" && o.order_status !== "cancelled" && o.order_status !== "payment_pending");
+    if (selectableList.length === 0) return;
+
+    const ids = selectableList.map(o => o.id);
+    const allSelected = ids.every(id => selectedIds.some(item => item.id === id));
+    if (allSelected) {
+      setSelectedIds(prev => prev.filter(item => !ids.includes(item.id)));
+    } else {
+      setSelectedIds(prev => {
+        const existing = new Set(prev.map(item => item.id));
+        return [...prev, ...selectableList
+          .filter(o => !existing.has(o.id))
+          .map(o => ({ id: o.id, order_number: o.order_number }))];
+      });
+    }
   };
 
   const toggleAll = () => {
@@ -393,6 +425,7 @@ export default function AdminOrders() {
     }
     // Open order details for other cases
     setSelectedOrder(order);
+    setShowAdminEdit(false);
   };
 
   const handleQuickOrdered = async (order) => {
@@ -420,6 +453,7 @@ export default function AdminOrders() {
 
   const handleQuickInWarehouse = async (order) => {
     setSelectedOrder(order);
+    setShowAdminEdit(false);
   };
 
   const handleDeleteCancelled = async (order) => {
@@ -466,10 +500,22 @@ export default function AdminOrders() {
     return shippingPools.find(p => (p.order_ids || []).some(id => String(id) === orderId)) || null;
   };
 
+  // 新窗口打开官方拼邮看板；被浏览器拦截时退回当前页打开
+  const openOfficialPoolBoard = () => {
+    const url = '/ShippingPool?view=official&tab=official_kanban';
+    const win = window.open(url, '_blank');
+    if (win) {
+      try { win.opener = null; } catch { /* ignore */ }
+      return;
+    }
+    toast.info('浏览器拦截了新窗口，已在当前页打开');
+    window.location.assign(url);
+  };
+
   const handleOpenPool = async (pool) => {
     const isOfficialPool = pool.is_admin_created === true;
     if (isOfficialPool) {
-      window.location.href = '/ShippingPool?view=official';
+      openOfficialPoolBoard();
       return;
     }
     setSelectedPool(pool);
@@ -738,31 +784,108 @@ export default function AdminOrders() {
               <tr><td colSpan={visibleCols.length + 2} className="text-center py-12 text-gray-400 text-sm">暂无订单</td></tr>
             ) : (() => {
               const renderData = groupBy === "none" ? orders : filtered;
-              const renderOrderRow = (order) => {
+
+              // 入库前都合并成一条拆单组：付款、下单整组操作；purchased 之后才拆开各自入库
+              const SPLIT_GROUP_STATUSES = [
+                "pending_confirmation",
+                "payment_pending",
+                "awaiting_payment_confirmation",
+                "paid",
+                "pending_purchase",
+              ];
+              // 拆单分组 key：子单取 parent_order_id，父单（有标记且 split_index=0）取自身 id
+              const splitParentKey = (o) => (o.parent_order_id != null && o.parent_order_id !== "")
+                ? String(o.parent_order_id)
+                : ((o.has_split_marker && Number(o.split_index) === 0) ? String(o.id) : null);
+
+              /**
+               * 列表分组：普通单 / 拆单组（付款前才合并）/ 拼邮池组
+               */
+              const buildGroupEntries = (list) => {
+                const splitMap = new Map();
+                list.forEach(o => {
+                  const key = splitParentKey(o);
+                  if (key == null) return;
+                  if (!splitMap.has(key)) splitMap.set(key, []);
+                  splitMap.get(key).push(o);
+                });
+
+                const used = new Set();
+                const entries = [];
+                for (const o of list) {
+                  if (used.has(o.id)) continue;
+
+                  const key = splitParentKey(o);
+                  const members = key != null ? splitMap.get(key) : null;
+                  if (members && members.length > 1
+                      && members.every(m => SPLIT_GROUP_STATUSES.includes(m.order_status))) {
+                    const sorted = [...members].sort((a, b) => Number(a.split_index ?? 0) - Number(b.split_index ?? 0));
+                    sorted.forEach(m => used.add(m.id));
+                    entries.push({ kind: "split", orders: sorted });
+                    continue;
+                  }
+
+                  const poolId = o.consolidation_pool_id;
+                  if (poolId != null) {
+                    const poolMembers = list.filter(x => !used.has(x.id) && x.consolidation_pool_id === poolId);
+                    if (poolMembers.length > 1) {
+                      poolMembers.forEach(m => used.add(m.id));
+                      entries.push({ kind: "pool", orders: poolMembers });
+                      continue;
+                    }
+                  }
+
+                  used.add(o.id);
+                  entries.push({ kind: "single", orders: [o] });
+                }
+                return entries;
+              };
+
+              const renderOrderRow = (order, group = null) => {
                 const pendingEdit = pendingEditRequests.find(r => r.order_id === parseInt(order.id));
+                const isFirstOfGroup = !group || group.isFirst;
+                const groupSpan = group?.span || 1;
+                const selectable = (o) => o.order_status !== "shipped" && o.order_status !== "cancelled" && o.order_status !== "payment_pending";
+                const groupSelectable = group ? group.orders.some(selectable) : false;
+                const groupAllSelected = group ? group.orders.every(o => selectedIds.some(item => item.id === o.id)) : false;
                 return (
                   <tr key={order.id} className={`hover:bg-gray-50 cursor-pointer ${pendingEdit ? "bg-orange-50/60" : ""}`} onClick={() => handleStatusClick(order)}>
-                    <td className="px-3 py-3" onClick={e => e.stopPropagation()}>
-                      {order.order_status !== "shipped" && order.order_status !== "cancelled" && order.order_status !== "payment_pending" && (
-                        <Checkbox checked={selectedIds.some(item => item.id === order.id)} onCheckedChange={() => toggleSelect(order.id, order.order_number)} />
+                    {isFirstOfGroup && (
+                    <td className="px-3 py-3 align-middle" rowSpan={groupSpan} onClick={e => e.stopPropagation()}>
+                      {group ? (
+                        groupSelectable && (
+                          <Checkbox checked={groupAllSelected} onCheckedChange={() => toggleGroupSelect(group.orders)} />
+                        )
+                      ) : (
+                        selectable(order) && (
+                          <Checkbox checked={selectedIds.some(item => item.id === order.id)} onCheckedChange={() => toggleSelect(order.id, order.order_number)} />
+                        )
                       )}
                     </td>
-                    {visibleCols.map(col => (
-                      <td key={col.key} className="px-3 py-3 max-w-[220px] overflow-hidden">
-                        {physicalController.renderCell(order, { ...col, _rules: storeTagRules }, {
-                          userAvatars: userProfileMap,
-                          storeTagRules,
-                          matchStoreTagResult,
-                          getStatusLabel,
-                          onOpenFullpaySettlement: (order, data) => {
-                            setSelectedFullpayOrder(order);
-                            setSettlementData(data);
-                            setShowFullpaySettlement(true);
-                          }
-                        })}
-                      </td>
-                    ))}
-                    <td className="px-3 py-3 whitespace-nowrap" onClick={e => e.stopPropagation()}>
+                    )}
+                    {visibleCols.map(col => {
+                      // 分组时状态列只在首行渲染，rowSpan 纵跨整组
+                      if (col.key === "order_status" && group && !isFirstOfGroup) return null;
+                      return (
+                        <td key={col.key}
+                          rowSpan={col.key === "order_status" && group ? groupSpan : undefined}
+                          className="px-3 py-3 max-w-[220px] overflow-hidden">
+                          {physicalController.renderCell(order, { ...col, _rules: storeTagRules }, {
+                            userAvatars: userProfileMap,
+                            storeTagRules,
+                            matchStoreTagResult,
+                            getStatusLabel,
+                            onOpenFullpaySettlement: (order, data) => {
+                              setSelectedFullpayOrder(order);
+                              setSettlementData(data);
+                              setShowFullpaySettlement(true);
+                            }
+                          })}
+                        </td>
+                      );
+                    })}
+                    {isFirstOfGroup && (
+                    <td className="px-3 py-3 whitespace-nowrap align-middle" rowSpan={groupSpan} onClick={e => e.stopPropagation()}>
                       <div className="flex flex-wrap gap-1 items-center">
                         {(order.unread_roles || []).includes("admin") && (
                           <span className="inline-flex items-center gap-1 text-xs bg-red-100 text-red-600 border border-red-200 px-1.5 py-0.5 rounded-full font-medium animate-pulse">
@@ -774,7 +897,7 @@ export default function AdminOrders() {
                             <Scissors className="w-3 h-3" />申请拆单
                           </span>
                         )}
-                        {order.has_split_marker && !order.parent_order_id && order.split_index !== -1 && (
+                        {order.has_split_marker && !order.parent_order_id && order.split_index === -1 && (
                           <span className="inline-flex items-center gap-1 text-xs bg-indigo-100 text-indigo-700 border border-indigo-200 px-1.5 py-0.5 rounded-full font-medium">
                             <span className="text-[10px]">✂</span>待拆分
                           </span>
@@ -797,9 +920,10 @@ export default function AdminOrders() {
                           </Button>
                         )}
                         {(order.order_status === "paid" || order.order_status === "pending_purchase") && canPlaceOrder && (
-                          order.has_split_marker
+                          // 只有「还没拆」的订单才需要进详情页拆分；已拆分的父单/子单各自直接「已下单」
+                          (order.has_split_marker && !order.parent_order_id && order.split_index === -1)
                             ? <Button size="sm" variant="outline" className="h-6 text-xs px-2 text-indigo-600 border-indigo-200"
-                                onClick={() => setSelectedOrder(order)}>
+                                onClick={() => { setShowAdminEdit(false); setSelectedOrder(order); }}>
                                 查看详情
                               </Button>
                             : <Button size="sm" variant="outline" className="h-6 text-xs px-2 text-indigo-600 border-indigo-200"
@@ -807,9 +931,9 @@ export default function AdminOrders() {
                                 已下单
                               </Button>
                         )}
-                        {/* [隐藏预出货] 暂时用 false && 短路隐藏，未删除，恢复时去掉 false && 即可 */}
-                        {false && order.order_status === "purchased" && order.pre_shipment && (
-                          <PreShipmentBadge preShipment={order.pre_shipment} />
+                        {/* 预出货：未付款时提交的显示「待付款」，付款成立后变蓝 */}
+                        {order.pre_shipment && (
+                          <PreShipmentBadge preShipment={order.pre_shipment} status={order.pre_shipment_status} />
                         )}
                         {order.order_status === "purchased" && canWarehouseIn && (
                           <Button size="sm" variant="outline" className="h-6 text-xs px-2 text-teal-600 border-teal-200"
@@ -817,6 +941,21 @@ export default function AdminOrders() {
                             入库
                           </Button>
                         )}
+                        {(() => {
+                          const req = splitRequests.find(r => Number(r.order_id) === Number(order.id));
+                          if (!req) return null;
+                          return (
+                            <>
+                              <span className="inline-flex items-center gap-1 text-xs bg-indigo-100 text-indigo-700 border border-indigo-200 px-1.5 py-0.5 rounded-full font-medium">
+                                拆单审核中
+                              </span>
+                              <Button size="sm" variant="outline" className="h-6 text-xs px-2 text-indigo-600 border-indigo-200 hover:bg-indigo-50"
+                                onClick={() => setReviewSplitRequest(req)}>
+                                <Scissors className="w-3 h-3 mr-1" />审核拆单
+                              </Button>
+                            </>
+                          );
+                        })()}
                         {order.order_status === "shipping_fee_pending" && (() => {
                           const pool = getOrderPool(order);
                           if (!pool) return null;
@@ -839,15 +978,23 @@ export default function AdminOrders() {
                           const poolHasPendingEdit = pendingEditRequests.some(r => String(r.target_pool_id) === String(pool.id));
                           return (
                             <>
-                            <Button size="sm" variant="outline"
-                              className={`h-6 text-xs px-2 ${isOfficialPool ? "text-blue-600 border-blue-200 hover:bg-blue-50" : isConsolidation ? "text-purple-600 border-purple-200 hover:bg-purple-50" : "text-teal-600 border-teal-200 hover:bg-teal-50"}`}
-                              onClick={() => handleOpenPool(pool)}>
-                              {isOfficialPool
-                                ? <><Layers className="w-3 h-3 mr-1" />查看官方拼邮</>
-                                : isConsolidation
-                                ? <><Layers className="w-3 h-3 mr-1" />查看拼邮</>
-                                : <><Send className="w-3 h-3 mr-1" />查看发货申请</>}
-                            </Button>
+                            {/* 官方拼邮用真实链接 target=_blank，避免 window.open 被浏览器拦截 */}
+                            {isOfficialPool ? (
+                              <Button asChild size="sm" variant="outline"
+                                className="h-6 text-xs px-2 text-blue-600 border-blue-200 hover:bg-blue-50">
+                                <a href="/ShippingPool?view=official&tab=official_kanban" target="_blank" rel="noopener noreferrer">
+                                  <Layers className="w-3 h-3 mr-1" />查看官方拼邮
+                                </a>
+                              </Button>
+                            ) : (
+                              <Button size="sm" variant="outline"
+                                className={`h-6 text-xs px-2 ${isConsolidation ? "text-purple-600 border-purple-200 hover:bg-purple-50" : "text-teal-600 border-teal-200 hover:bg-teal-50"}`}
+                                onClick={() => handleOpenPool(pool)}>
+                                {isConsolidation
+                                  ? <><Layers className="w-3 h-3 mr-1" />查看拼邮</>
+                                  : <><Send className="w-3 h-3 mr-1" />查看发货申请</>}
+                              </Button>
+                            )}
                             {isOfficialPool && (
                               <Button size="sm" variant="outline"
                                 className="h-6 text-xs px-2 text-teal-600 border-teal-200 hover:bg-teal-50"
@@ -890,11 +1037,23 @@ export default function AdminOrders() {
                         )}
                       </div>
                     </td>
+                    )}
                   </tr>
                 );
               };
 
-              if (groupBy === "none") return renderData.map(renderOrderRow);
+              if (groupBy === "none") {
+                return buildGroupEntries(renderData).flatMap(entry => (
+                  entry.orders.length > 1
+                    ? entry.orders.map((o, idx) => renderOrderRow(o, {
+                        span: entry.orders.length,
+                        isFirst: idx === 0,
+                        orders: entry.orders,
+                        kind: entry.kind,
+                      }))
+                    : renderOrderRow(entry.orders[0])
+                ));
+              }
 
               // Build groups using controller
               const groups = {};
@@ -968,26 +1127,46 @@ export default function AdminOrders() {
         className="mt-1"
       />
 
-      {selectedOrder && canEditOrder && (
+      {selectedOrder && (
+        <OrderDetailPanel
+          orderId={selectedOrder.id}
+          currentUser={user}
+          onClose={() => { setSelectedOrder(null); setShowAdminEdit(false); }}
+          onRefresh={fetchOrders}
+          onAdminEdit={() => setShowAdminEdit(true)}
+        />
+      )}
+
+      {selectedOrder && showAdminEdit && canEditOrder && (
         <AdminOrderEditModal
           order={selectedOrder}
           initialItemSizeTemplates={itemSizeTemplates}
           shippingPools={shippingPools}
           currentUser={user}
           userProfileMap={userProfileMap}
-          onClose={() => setSelectedOrder(null)}
-          onSaved={() => { setSelectedOrder(null); fetchOrders(); }}
+          onClose={() => setShowAdminEdit(false)}
+          onSaved={() => { setShowAdminEdit(false); setSelectedOrder(null); fetchOrders(); }}
           onOpenPool={async (poolId, isOfficialPool = false) => {
+            setShowAdminEdit(false);
             setSelectedOrder(null);
             if (!poolId) return;
             
             if (isOfficialPool) {
-              window.location.href = '/ShippingPool?view=official';
+              openOfficialPoolBoard();
               return;
             }
                         
             setSelectedPool({ id: poolId });
           }}
+        />
+      )}
+
+      {reviewSplitRequest && (
+        <SplitRequestReviewDialog
+          request={reviewSplitRequest}
+          order={orders.find(o => Number(o.id) === Number(reviewSplitRequest.order_id))}
+          onClose={() => setReviewSplitRequest(null)}
+          onSuccess={() => { setReviewSplitRequest(null); fetchOrders(); }}
         />
       )}
 

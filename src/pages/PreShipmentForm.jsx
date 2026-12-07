@@ -8,7 +8,7 @@ import { useState, useEffect } from "react";
 import { useNavigate } from "react-router-dom";
 import { createPageUrl } from "@/utils";
 import { base44 } from "@/api/base44Client";
-import { fetchTenantConfig, tenantEntity } from "@/lib/tenantApi";
+import { fetchTenantConfig, tenantEntity, shippingPoolApi } from "@/lib/tenantApi";
 import { useCurrentUser } from "@/hooks/useCurrentUser";
 import AddressForm, { EMPTY_ADDRESS_FORM, serializeAddressToText, isAddressFormValid } from "@/components/common/AddressForm";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -20,10 +20,9 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Badge } from "@/components/ui/badge";
 import { Alert, AlertDescription } from "@/components/ui/alert";
-import { Switch } from "@/components/ui/switch";
-import { Truck, Package, MapPin, Check, ChevronLeft, PlusCircle, Zap, Search, Calculator, AlertTriangle, Image, X } from "lucide-react";
+import { Truck, Package, MapPin, Check, ChevronLeft, PlusCircle, Zap, Search } from "lucide-react";
 import PaymentMethodSelector from "@/components/common/PaymentMethodSelector";
-import { ImageWithViewer } from "@/components/common/ImageViewer";
+import MultiImageUploader from "@/components/common/MultiImageUploader";
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import PreShipmentFormFullPayOnce from "@/components/PreShipmentFormFullPayOnce";
@@ -38,6 +37,9 @@ export default function PreShipmentForm() {
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [submitted, setSubmitted] = useState(false);
+  // 是否需要接着付款：由后端返回（order.pre_shipment_need_payment 或保存结果里的 need_payment）
+  const [needPayment, setNeedPayment] = useState(false);
+  const [paymentTarget, setPaymentTarget] = useState(null);
 
   // Config data
   const [shippingMethods, setShippingMethods] = useState([]);
@@ -50,13 +52,13 @@ export default function PreShipmentForm() {
   const [consType, setConsType] = useState(""); // "" = direct, "transit" = transit
   const [joinOfficialPool, setJoinOfficialPool] = useState(false); // Join official shipping pool
   const [selectedPoolId, setSelectedPoolId] = useState(""); // Specific pool selection
+  const [poolPickerOpen, setPoolPickerOpen] = useState(false);
   const [joinExistingPool, setJoinExistingPool] = useState(false); // Join existing pool (direct or transit)
   const [selectedExistingPoolId, setSelectedExistingPoolId] = useState(""); // Selected existing pool
   const [shippingMethod, setShippingMethod] = useState("");
   const [scheduledDate, setScheduledDate] = useState("");
   const [userNote, setUserNote] = useState("");
-  const [noteImages, setNoteImages] = useState([]); // Images for note section
-  const [uploadingImages, setUploadingImages] = useState(false);
+  const [noteImages, setNoteImages] = useState([]); // 备注图片（上传路径 pre_ship_note）
   const [transitLocationId, setTransitLocationId] = useState("");
   const [transitShippingMethodId, setTransitShippingMethodId] = useState("");
   const [selectedAddonIds, setSelectedAddonIds] = useState([]);
@@ -81,6 +83,8 @@ export default function PreShipmentForm() {
 
   // Pre-shipment feature settings
   const [preShipmentEnabled, setPreShipmentEnabled] = useState(true);
+  // 预付款开启时：预出货是「提前付运费」的附加功能，按需求只允许加入官方拼邮
+  const [prepayEnabled, setPrepayEnabled] = useState(false);
   const [fullpayOnceFeatureEnabled, setFullpayOnceFeatureEnabled] = useState(false);
   const [allowedMethodCodes, setAllowedMethodCodes] = useState([]);
   const [preShipmentSubmittedReminder, setPreShipmentSubmittedReminder] = useState("");
@@ -95,17 +99,39 @@ export default function PreShipmentForm() {
 
     const loadData = async () => {
       try {
-        const [ord, cfg, prefs, methods, poolsRes, tenantSettingsRes] = await Promise.all([
-        base44.functions.invoke('getTenantOrders', {}).then((r) => (r.data?.orders || []).find((o) => o.id === orderId)),
-        fetchTenantConfig(),
-        tenantEntity.list('UserPreference', { user_email: user.email }).catch(() => []),
-        base44.functions.invoke('managePaymentMethod', { action: 'list' }).then((r) => r.data?.methods || []).catch(() => []),
-        base44.functions.invoke('getTenantShippingPools', { status: 'pending' }).catch(() => ({ data: { pools: [] } })),
-        base44.functions.invoke('getTenantSettings', {}).catch(() => ({ data: { settings: {}, raw: [] } })),
+        const [orderDetail, cfg, prefs, methods, poolPage] = await Promise.all([
+          // 订单详情：order/info/orderDetail 返回 OrderDetailDto，含 pre_shipment / pre_shipment_status
+          base44.functions.invoke('order/info/orderDetail', { id: String(orderId) })
+            .then((r) => r.data || null)
+            .catch(() => null),
+          fetchTenantConfig(),
+          tenantEntity.list('UserPreference', { user_email: user.email }).catch(() => []),
+          // 支付方式与提交订单页共用同一份配置
+          base44.functions
+            .invoke('config/page/getSubmitOrderPageData', {})
+            .then((r) => r?.data?.payment_methods || [])
+            .catch(() => []),
+          // 可加入的官方拼邮池：后端按订单所属租户筛选，前端不再二次过滤
+          shippingPoolApi
+            .officialList(orderId)
+            .catch(() => []),
         ]);
-        const tenantSettings = tenantSettingsRes?.data?.settings || {};
+        const ord = orderDetail;
+        // fetchTenantConfig 返回的 settings 是 [{ key, value }] 数组，这里摊平成对象方便按键读取
+        const tenantSettings = Array.isArray(cfg?.settings)
+          ? cfg.settings.reduce((acc, s) => { if (s?.key) acc[s.key] = s.value; return acc; }, {})
+          : (cfg?.settings || {});
+        const poolsRes = { data: { pools: Array.isArray(poolPage) ? poolPage : [] } };
         // Feature gate + allowed shipping methods whitelist
         if (tenantSettings['pre_shipment_enabled'] === 'false') setPreShipmentEnabled(false);
+        const prepayOn = tenantSettings['prepay_enabled'] === 'true' || tenantSettings['prepay_enabled'] === '1';
+        setPrepayEnabled(prepayOn);
+        // 预付款只作为「预出货到官方拼邮」的附加功能：强制走官方拼邮，不允许直接发货/中转
+        if (prepayOn) {
+          setConsType('official_pool');
+          setJoinOfficialPool(true);
+          setUseNewAddress(false);
+        }
         // fullpay_once_enabled defaults to false — only enabled when explicitly set to 'true'
         setFullpayOnceFeatureEnabled(tenantSettings['fullpay_once_enabled'] === 'true');
         if (tenantSettings['pre_shipment_submitted_reminder']) {
@@ -129,6 +155,8 @@ export default function PreShipmentForm() {
         if (!isMounted) return;
 
         setOrder(ord || null);
+        // 是否需要付款由后端给出（未付款订单保存后仍可继续去付款）
+        setNeedPayment(ord?.pre_shipment_need_payment === true);
 
         // Pre-fill form if order already has pre_shipment data (edit mode)
         if (ord?.pre_shipment) {
@@ -141,11 +169,20 @@ export default function PreShipmentForm() {
           setConsType(savedConsType);
           if (ps.transit_location_id) setTransitLocationId(ps.transit_location_id);
           if (ps.transit_shipping_method_id) setTransitShippingMethodId(ps.transit_shipping_method_id);
-          if (ps.selected_addon_ids) setSelectedAddonIds(ps.selected_addon_ids);
+          // addon id 在 JSON 里是字符串、后端实体里是数字，统一转成字符串比较，否则勾选态会丢
+          if (ps.selected_addon_ids) setSelectedAddonIds(ps.selected_addon_ids.map(String));
+          // 恢复用户自定义过的增值服务金额（selected_addons 里存了当时的 fee）
+          if (Array.isArray(ps.selected_addons) && ps.selected_addons.length > 0) {
+            const savedFees = {};
+            ps.selected_addons.forEach((sa) => {
+              if (sa && sa.id != null && sa.fee != null) savedFees[String(sa.id)] = String(sa.fee);
+            });
+            if (Object.keys(savedFees).length > 0) setAddonCustomFees(savedFees);
+          }
           // Restore the specific pool selection (use target_pool_id, NOT pool_created which is an automation flag)
           if (savedConsType === "official_pool") {
             setJoinOfficialPool(true);
-            setSelectedPoolId(ps.target_pool_id || "");
+            setSelectedPoolId(ps.target_pool_id ? String(ps.target_pool_id) : "");
           }
           // Restore join existing pool selection (for both direct and transit)
           if (ps.join_existing_pool && ps.target_pool_id) {
@@ -217,24 +254,13 @@ export default function PreShipmentForm() {
         });
 
         setPaymentMethods((prev) => {
-          const prevIds = prev.map((m) => m.id || m.name).join(',');
-          const newIds = (methods || []).map((m) => m.id || m.name).join(',');
+          const prevIds = prev.map((m) => m.id || m.method_name).join(',');
+          const newIds = (methods || []).map((m) => m.id || m.method_name).join(',');
           return prevIds === newIds ? prev : methods || [];
         });
 
-        // Set all available pools for user to join
-        const allPools = poolsRes.data?.pools || [];
-        
-        // Filter pools that user can join:
-        // - All admin-created official pools (any status)
-        // - User's own pools (direct shipping or transit consolidation, pending/processing status)
-        // - Other users' non-private transit pools (pending status)
-        const availablePools = allPools.filter((p) =>
-        p.is_admin_created || (
-          (p.status === "pending" || p.status === "processing") && (p.creator_email === user.email || p.consolidation_type === 'transit')
-        )
-        );
-        setOfficialPools(availablePools);
+        // 可加入的官方拼邮池由后端按订单所属租户返回，前端不再过滤
+        setOfficialPools(poolsRes.data.pools);
 
         const pref = prefs[0];
         const addrs = (pref?.saved_addresses || []).map((a) => ({ ...EMPTY_ADDRESS_FORM, ...a }));
@@ -310,71 +336,25 @@ export default function PreShipmentForm() {
     }
   };
 
-  // Note image upload handlers
-  const handleNoteImageUpload = async (files) => {
-    if (files.length === 0) return;
-    
-    setUploadingImages(true);
-    try {
-      const uploadPromises = Array.from(files).map(file => 
-        base44.integrations.Core.UploadFile({ file }).then(r => r.file_url)
-      );
-      const urls = await Promise.all(uploadPromises);
-      setNoteImages(prev => [...prev, ...urls]);
-    } catch (error) {
-      console.error('Note image upload failed:', error);
-      alert('图片上传失败：' + error.message);
-    } finally {
-      setUploadingImages(false);
-    }
-  };
-
-  const handleNoteImagePaste = async (e) => {
-    const items = e.clipboardData?.items;
-    if (!items) return;
-    
-    const files = [];
-    for (let i = 0; i < items.length; i++) {
-      if (items[i].type.startsWith('image/')) {
-        const file = items[i].getAsFile();
-        if (file) files.push(file);
-      }
-    }
-    
-    if (files.length > 0) {
-      e.preventDefault();
-      await handleNoteImageUpload(files);
-    }
-  };
-
-  const handleNoteImageDrop = async (e) => {
-    e.preventDefault();
-    const files = e.dataTransfer?.files;
-    if (!files || files.length === 0) return;
-    
-    const imageFiles = Array.from(files).filter(f => f.type.startsWith('image/'));
-    if (imageFiles.length > 0) {
-      await handleNoteImageUpload(imageFiles);
-    }
-  };
-
-  const handleRemoveNoteImage = (url) => {
-    setNoteImages(prev => prev.filter(u => u !== url));
-  };
+  // 备注图片统一交给 MultiImageUploader 处理（上传/粘贴/拖拽/删除）
 
   // Filter addons based on selected transit location's disabled_addon_ids
   const selectedTransitLocation = transitLocations.find((l) => l.id === transitLocationId);
   const disabledAddonIds = consType === "transit" && selectedTransitLocation?.disabled_addon_ids ?
   selectedTransitLocation.disabled_addon_ids :
   [];
-  const availableAddons = shippingAddons.filter((a) => !disabledAddonIds.includes(a.id));
+  const disabledAddonIdStrings = disabledAddonIds.map(String);
+  const availableAddons = shippingAddons.filter((a) => !disabledAddonIdStrings.includes(String(a.id)));
 
   // Remove any selected addons that are now disabled when transit location changes
-  const effectiveSelectedAddonIds = selectedAddonIds.filter((id) => !disabledAddonIds.includes(id));
-  const selectedAddons = availableAddons.filter((a) => effectiveSelectedAddonIds.includes(a.id));
+  const effectiveSelectedAddonIds = selectedAddonIds.map(String).filter((id) => !disabledAddonIdStrings.includes(id));
+  const selectedAddons = availableAddons.filter((a) => effectiveSelectedAddonIds.includes(String(a.id)));
 
   // When user picks a specific official pool (not "default"), shipping method is not required
   const specificPoolSelected = consType === "official_pool" && !!selectedPoolId;
+
+  // 订单是否还欠款：由后端下发（order/info/orderDetail 里的 pre_shipment_need_payment），前端不自行判断状态
+  const orderNeedsPayment = order?.pre_shipment_need_payment === true;
 
   const canSubmit = () => {
     // If joining existing pool, shipping method is inherited - no need to select
@@ -386,6 +366,8 @@ export default function PreShipmentForm() {
       if (consType === "official_pool") return true;
       return isAddressFormValid(address);
     }
+    // 官方拼邮的最后一程运输方式由管理员在中转地工作面板统一安排，这里不强制选择
+    if (consType === "official_pool") return true;
     // Otherwise, shipping method is required unless specific pool selected
     if (!specificPoolSelected && !shippingMethod) return false;
     if (consType === "transit") {
@@ -445,7 +427,7 @@ export default function PreShipmentForm() {
     const transitLoc = transitLocations.find((l) => l.id === transitLocationId);
 
     // Handle official pool selection
-    const selectedPool = officialPools.find((p) => p.id === selectedPoolId);
+    const selectedPool = officialPools.find((p) => String(p.id) === String(selectedPoolId));
     const poolCode = selectedPool?.pool_code || "";
 
     // Handle existing pool selection (direct or transit)
@@ -484,8 +466,14 @@ export default function PreShipmentForm() {
       settlement_status: "pending"
     } : null;
 
+    // 运输方式主键：入库自动建池时直接使用，避免后端再按名称反查
+    const selectedShippingMethodRecord = (shippingMethods || []).find((m) => m.code === shippingMethod)
+      || (shippingMethods || []).find((m) => m.name === shippingMethod)
+      || null;
+
     const preShipment = {
       shipping_method: shippingMethod,
+      shipping_method_id: selectedShippingMethodRecord?.id || null,
       scheduled_ship_date: scheduledDate,
       user_note: userNote,
       note_image_urls: noteImages,
@@ -508,7 +496,9 @@ export default function PreShipmentForm() {
         const isCustomizable = a.is_user_customizable;
         return {
           id: a.id,
-          name: a.name,
+          name: a.service_name || a.name,
+          // AddonOption 的展示名在 service_name 上，name 可能不存在
+          service_name: a.service_name || a.name,
           fee: isCustomizable && customFee !== undefined ? customFee : a.fee,
           fee_currency: a.fee_currency
         };
@@ -526,36 +516,43 @@ export default function PreShipmentForm() {
       order_id: orderId,
       pre_shipment: preShipment
     };
-    
-    // Also update order-level fields for one-time payment
-    if (fullPayOnceConfig) {
-      updatePayload.user_estimated_weight_g = fullPayOnceConfig.user_estimated_weight_g;
-      updatePayload.shipping_method = fullPayOnceConfig.shipping_method_code;
-      updatePayload.destination_country = fullPayOnceConfig.destination_country;
-      updatePayload.fullpay_once_config = fullPayOnceConfig;
+
+    // 「保存」与「保存并付款」是两个后端方法，是否需要付款由后端返回的 need_payment 决定
+    const endpoint = goToPayment
+      ? 'order/info/submitPreShipmentForPayment'
+      : 'order/info/savePreShipment';
+
+    let res;
+    try {
+      res = await base44.functions.invoke(endpoint, updatePayload);
+    } catch (error) {
+      setSubmitting(false);
+      const message = error?.response?.data?.message || error?.data?.message || error?.message || '保存预出货信息失败，请稍后重试';
+      alert(message);
+      return;
     }
-    
-    const res = await base44.functions.invoke('updateTenantOrder', updatePayload);
+
+    const result = res?.data || {};
+    const savedOrder = result.order || null;
 
     // Update local order state so subsequent edits in the same session see fresh data
-    if (res?.data?.order) {
-      setOrder(res.data.order);
+    if (savedOrder) {
+      setOrder(savedOrder);
     } else {
-      setOrder((prev) => ({ ...prev, pre_shipment: preShipment }));
+      setOrder((prev) => ({ ...prev, pre_shipment: preShipment, pre_shipment_status: 'submitted' }));
     }
 
     setSubmitting(false);
+    setNeedPayment(!!result.need_payment);
+    setPaymentTarget(result.need_payment ? {
+      pmId: result.payment_method_id || paymentMethod || "other",
+      currency: result.currency || "JPY"
+    } : null);
 
-    // Use updated order state for payment redirect decision
-    const latestOrder = res?.data?.order || order;
-    // Needs payment if: awaiting payment OR fullpay_once just enabled (need to pay product+shipping together)
-    const needsPayment = latestOrder.payment_status === "awaiting_payment" ||
-                         latestOrder.order_status === "payment_pending";
-    if (goToPayment && needsPayment) {
-      const m = paymentMethods.find((pm) => (pm.provider_key || pm.name) === paymentMethod || pm.value === paymentMethod);
-      const cur = m?.payment_currency || "JPY";
-      const method = paymentMethod || "other";
-      navigate(`/Payment?order_id=${orderId}&pm_id=${method}&pay_currency=${cur}`);
+    if (goToPayment && result.need_payment) {
+      const pmId = result.payment_method_id || paymentMethod || "other";
+      const currency = result.currency || "JPY";
+      navigate(`/Payment?order_id=${orderId}&pm_id=${pmId}&pay_currency=${currency}`);
       return;
     }
 
@@ -563,6 +560,14 @@ export default function PreShipmentForm() {
   };
 
   if (loading) {
+    // 没有 order_id 时加载副作用会直接 return，不能一直显示「加载中」
+    if (!orderId) {
+      return (
+        <div className="max-w-2xl mx-auto py-12 text-center text-gray-500">
+          <p className="text-sm">缺少订单参数，请从「我的订单」进入预出货填写。</p>
+          <Button variant="outline" size="sm" className="mt-4" onClick={() => navigate(createPageUrl("MyOrders"))}>返回我的订单</Button>
+        </div>);
+    }
     return <div className="max-w-2xl mx-auto py-12 text-center text-gray-400 text-sm">加载中...</div>;
   }
 
@@ -613,12 +618,11 @@ export default function PreShipmentForm() {
           <Button variant="outline" className="flex-1" onClick={() => navigate(createPageUrl("MyOrders"))}>
             查看我的订单
           </Button>
-          {(order.payment_status === "awaiting_payment" || order.order_status === "payment_pending") &&
+          {needPayment &&
           <Button className="flex-1 bg-red-600 hover:bg-red-700"
           onClick={() => {
-            const m = paymentMethods.find((pm) => (pm.provider_key || pm.name) === paymentMethod);
-            const cur = m?.payment_currency || "JPY";
-            navigate(`/Payment?order_id=${orderId}&pm_id=${paymentMethod || "other"}&pay_currency=${cur}`);
+            const target = paymentTarget || { pmId: paymentMethod || "other", currency: "JPY" };
+            navigate(`/Payment?order_id=${orderId}&pm_id=${target.pmId}&pay_currency=${target.currency}`);
           }}>
               前往付款
             </Button>
@@ -629,7 +633,7 @@ export default function PreShipmentForm() {
   }
 
   return (
-    <div className="max-w-2xl mx-auto space-y-5">
+    <div className="max-w-6xl mx-auto space-y-5">
       <div className="flex items-center gap-3">
         <button onClick={() => navigate(createPageUrl("MyOrders"))} className="text-gray-400 hover:text-gray-600">
           <ChevronLeft className="w-5 h-5" />
@@ -639,6 +643,10 @@ export default function PreShipmentForm() {
           <p className="text-sm text-gray-400 mt-0.5">预先填写，入库后自动生成发货申请</p>
         </div>
       </div>
+
+      <div className="grid gap-5 lg:grid-cols-2 lg:items-start">
+        {/* 左列：预出货信息 → 运输方式 */}
+        <div className="space-y-5">
 
       {/* Order card */}
       <Card className="border-gray-200">
@@ -671,9 +679,14 @@ export default function PreShipmentForm() {
         <CardContent className="space-y-3">
           {/* Direct vs transit vs official pool */}
           <div className="space-y-2">
+            {prepayEnabled && (
+              <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                已开启预付款：预出货用于提前支付运费，只能加入官方拼邮。
+              </p>
+            )}
             {[
-            { key: "", label: "直接发货", desc: "货品直接从日本发往收货地址" },
-            ...(transitLocations.length > 0 ? [{ key: "transit", label: "发往中转地", desc: "货品先发往中转地，再自行安排" }] : []),
+            ...(prepayEnabled ? [] : [{ key: "", label: "直接发货", desc: "货品直接从日本发往收货地址" }]),
+            ...(!prepayEnabled && transitLocations.length > 0 ? [{ key: "transit", label: "发往中转地", desc: "货品先发往中转地，再自行安排" }] : []),
             { key: "official_pool", label: "加入官方拼邮", desc: "加入管理员创建的拼邮池，享受优惠运费" }].
             map((opt) =>
             <label key={opt.key} className={`flex items-start gap-3 p-3 rounded-xl border cursor-pointer transition-colors ${consType === opt.key ? "border-red-300 bg-red-50" : "border-gray-200 hover:bg-gray-50"}`}>
@@ -1206,7 +1219,7 @@ export default function PreShipmentForm() {
               <p className="text-[10px] text-gray-500 mt-0.5">管理员创建 · 优惠运费</p>
             </div>
             <div className="p-2">
-              <Popover>
+              <Popover open={poolPickerOpen} onOpenChange={setPoolPickerOpen}>
                 <PopoverTrigger asChild>
                   <Button
                     variant="outline"
@@ -1215,11 +1228,11 @@ export default function PreShipmentForm() {
                     {selectedPoolId ?
                       <span className="truncate">
                         {(() => {
-                          const pool = adminPools.find(p => p.id === selectedPoolId);
+                          const pool = adminPools.find(p => String(p.id) === String(selectedPoolId));
                           return pool ? `${pool.pool_code} · ${pool.title || ''}` : '选择拼邮池';
                         })()}
                       </span> :
-                      <span className="text-gray-500">🏷️ 默认匹配（自动推荐）</span>
+                      <span className="text-gray-500">🏷️ 不指定（入库后由管理员分配）</span>
                     }
                     <Search className="w-4 h-4 opacity-50" />
                   </Button>
@@ -1232,26 +1245,26 @@ export default function PreShipmentForm() {
                       <CommandGroup>
                         <CommandItem
                           value="default"
-                          onSelect={() => setSelectedPoolId("")}
+                          onSelect={() => { setSelectedPoolId(""); setPoolPickerOpen(false); }}
                           className="flex items-center gap-2"
                         >
                           <div className={`w-4 h-4 rounded-full border flex items-center justify-center ${!selectedPoolId ? 'border-blue-600' : 'border-gray-300'}`}>
                             {!selectedPoolId && <div className="w-2 h-2 rounded-full bg-blue-600" />}
                           </div>
                           <div className="flex-1">
-                            <p className="text-sm font-medium">🏷️ 默认匹配</p>
-                            <p className="text-xs text-gray-500">自动推荐同运输方式拼邮池</p>
+                            <p className="text-sm font-medium">🏷️ 不指定</p>
+                            <p className="text-xs text-gray-500">入库后由管理员按运输方式分配拼邮池</p>
                           </div>
                         </CommandItem>
                         {adminPools.map((pool) => (
                           <CommandItem
                             key={pool.id}
                             value={`${pool.pool_code} ${pool.title || ''} ${pool.shipping_method || ''}`}
-                            onSelect={() => setSelectedPoolId(pool.id)}
+                            onSelect={() => { setSelectedPoolId(String(pool.id)); setPoolPickerOpen(false); }}
                             className="flex items-center gap-2"
                           >
-                            <div className={`w-4 h-4 rounded-full border flex items-center justify-center ${selectedPoolId === pool.id ? 'border-blue-600' : 'border-gray-300'}`}>
-                              {selectedPoolId === pool.id && <div className="w-2 h-2 rounded-full bg-blue-600" />}
+                            <div className={`w-4 h-4 rounded-full border flex items-center justify-center ${String(selectedPoolId) === String(pool.id) ? 'border-blue-600' : 'border-gray-300'}`}>
+                              {String(selectedPoolId) === String(pool.id) && <div className="w-2 h-2 rounded-full bg-blue-600" />}
                             </div>
                             <div className="flex-1 min-w-0">
                               <div className="flex items-center gap-1.5">
@@ -1287,7 +1300,7 @@ export default function PreShipmentForm() {
                   className="mt-2 h-7 text-xs text-gray-500 w-full"
                   onClick={() => setSelectedPoolId("")}
                 >
-                  清除选择，使用默认匹配
+                  清除选择（入库后由管理员分配）
                 </Button>
               )}
             </div>
@@ -1306,8 +1319,26 @@ export default function PreShipmentForm() {
         </CardHeader>
         <CardContent className="space-y-3">
           <div>
-            <Label className="text-xs text-gray-500">运输方式 *</Label>
+            <Label className="text-xs text-gray-500">
+              运输方式 {consType === "official_pool" ? "（由管理员安排）" : "*"}
+            </Label>
+            {consType === "official_pool" && (
+              <div className="mt-1 rounded-lg border border-blue-200 bg-blue-50 px-3 py-2">
+                <div className="flex items-center gap-1.5 text-xs font-medium text-blue-700">
+                  <Truck className="w-3.5 h-3.5" /> 最后一程运输方式由管理员统一安排
+                </div>
+                <p className="mt-1 text-xs leading-relaxed text-blue-600">
+                  官方拼邮会在中转地统一打包发货，运输方式由管理员在中转地工作面板决定，这里不需要选择
+                  {(() => {
+                    const pool = officialPools.find(p => String(p.id) === String(selectedPoolId));
+                    return pool?.shipping_method ? `；当前拼邮池：${pool.shipping_method}` : "。";
+                  })()}
+                </p>
+              </div>
+            )}
             {(() => {
+              // 官方拼邮：运输方式由管理员统一安排，不渲染选择器
+              if (consType === "official_pool") return null;
               // Filter shipping methods based on consType and their enabled settings
               let filteredMethods = shippingMethods;
               if (consType === "") {
@@ -1364,6 +1395,11 @@ export default function PreShipmentForm() {
         </CardContent>
       </Card>
 
+        </div>
+
+        {/* 右列：收货地址 → 操作按钮 */}
+        <div className="space-y-5">
+
       {/* Address (only for direct shipment) */}
       {consType === "" &&
       <Card className={`border-gray-200 transition-opacity ${joinExistingPool && selectedExistingPoolId ? "opacity-40 pointer-events-none" : ""}`}>
@@ -1418,24 +1454,24 @@ export default function PreShipmentForm() {
           </CardHeader>
           <CardContent className="space-y-2">
             {availableAddons.map((a) => {
-            const isSelected = effectiveSelectedAddonIds.includes(a.id);
+            const isSelected = effectiveSelectedAddonIds.includes(String(a.id));
             const isCustomizable = a.is_user_customizable;
             return (
               <div key={a.id} className={`rounded-lg border p-2.5 transition-colors ${isSelected ? "border-yellow-400 bg-yellow-50" : "border-gray-200 hover:bg-gray-50"}`}>
                   <label className="flex items-center justify-between gap-3 cursor-pointer">
                     <div className="flex items-center gap-2 flex-1">
                       <Checkbox checked={isSelected}
-                    onCheckedChange={(v) => setSelectedAddonIds((prev) => v ? [...prev, a.id] : prev.filter((id) => id !== a.id))} />
+                    onCheckedChange={(v) => setSelectedAddonIds((prev) => v ? [...prev.map(String), String(a.id)] : prev.filter((id) => String(id) !== String(a.id)))} />
                       <div className="flex flex-col gap-0.5">
                         <div className="flex items-center gap-2 flex-wrap">
-                          <span className="text-sm font-medium text-gray-800">{a.name}</span>
+                          <span className="text-sm font-medium text-gray-800">{a.service_name}</span>
                           {isCustomizable &&
                         <Badge className="text-[10px] bg-green-100 text-green-700 border-green-200">用户可自定义</Badge>
                         }
                           {a.description && <span className="text-xs text-gray-400">{a.description}</span>}
                         </div>
                         {isCustomizable &&
-                      <span className="text-[10px] text-gray-500">区间：{a.fee_currency || "JPY"} {a.min_fee} - {a.max_fee} · 默认：{Number(a.fee || 0).toLocaleString()}</span>
+                      <span className="text-[10px] text-gray-500">区间：{a.fee_currency || "JPY"} {a.fee_min} - {a.fee_max} · 默认：{Number(a.fee || 0).toLocaleString()}</span>
                       }
                       </div>
                     </div>
@@ -1511,60 +1547,20 @@ export default function PreShipmentForm() {
           <CardTitle className="text-sm font-semibold text-gray-700">备注（可选）</CardTitle>
         </CardHeader>
         <CardContent>
-          <div
-            onDrop={handleNoteImageDrop}
-            onDragOver={(e) => e.preventDefault()}
-            onPaste={handleNoteImagePaste}
-          >
-            <Textarea 
-              rows={2} 
-              className="text-sm" 
-              placeholder="特殊要求、包装说明...（支持粘贴或拖拽上传图片）"
-              value={userNote} 
-              onChange={(e) => setUserNote(e.target.value)} 
-            />
-            
-            {/* Image upload button */}
-            <div className="mt-2 flex items-center gap-2">
-              <input
-                type="file"
-                id="note-image-upload"
-                accept="image/*"
-                multiple
-                className="hidden"
-                onChange={(e) => handleNoteImageUpload(e.target.files)}
-              />
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                className="h-7 text-xs"
-                onClick={() => document.getElementById('note-image-upload').click()}
-                disabled={uploadingImages}
-              >
-                <Image className="w-3.5 h-3.5 mr-1" />
-                {uploadingImages ? '上传中...' : '上传图片'}
-              </Button>
-            </div>
-            
-            {/* Uploaded images preview */}
-            {noteImages.length > 0 && (
-              <div className="mt-3 flex flex-wrap gap-2">
-                {noteImages.map((url) => (
-                  <div key={url} className="relative group">
-                    <ImageWithViewer src={url} alt="Note attachment" thumbClassName="w-20 h-20 object-cover rounded border" />
-                    <button
-                      type="button"
-                      onClick={() => handleRemoveNoteImage(url)}
-                      className="absolute -top-1.5 -right-1.5 bg-red-500 text-white rounded-full p-0.5 opacity-0 group-hover:opacity-100 transition-opacity"
-                    >
-                      <X className="w-3 h-3" />
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
+          <Textarea
+            rows={2}
+            className="text-sm"
+            placeholder="特殊要求、包装说明..."
+            value={userNote}
+            onChange={(e) => setUserNote(e.target.value)}
+          />
+          <MultiImageUploader
+            id="pre-ship-note-images"
+            className="mt-2"
+            uploadPath="pre_ship_note"
+            value={noteImages}
+            onChange={setNoteImages}
+          />
         </CardContent>
       </Card>
 
@@ -1585,21 +1581,26 @@ export default function PreShipmentForm() {
         </Card>
       }
 
-      {/* Actions */}
+      {/* Actions：已付款订单只保留「保存预出货信息」，欠款订单才显示「保存信息并付款」 */}
       <div className="flex gap-3 pb-4">
         <Button
-          variant="outline"
-          className="flex-1"
+          variant={orderNeedsPayment ? "outline" : "default"}
+          className={`flex-1 ${orderNeedsPayment ? "" : "bg-red-600 hover:bg-red-700"}`}
           disabled={!canSubmit() || submitting}
           onClick={() => handleSubmit(false)}>
           {submitting ? "保存中..." : "保存预出货信息"}
         </Button>
+        {orderNeedsPayment &&
         <Button
           className="flex-1 bg-red-600 hover:bg-red-700"
           disabled={!canSubmit() || submitting}
           onClick={() => handleSubmit(true)}>
           {submitting ? "保存中..." : "保存信息并付款"}
         </Button>
+        }
+      </div>
+
+        </div>
       </div>
     </div>);
 

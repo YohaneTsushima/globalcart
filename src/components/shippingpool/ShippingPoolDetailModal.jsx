@@ -4,7 +4,7 @@
  * Admin can edit tracking number, actual fee.
  */
 import { useState, useEffect, useMemo, useRef } from "react";
-import { X, Package, Edit2, Save, MoreVertical, ArrowRight, RotateCcw, Loader2, Search, Trash2, AlertCircle, CheckCircle, XCircle, CreditCard, ExternalLink, Upload, Truck, MapPin, PlusCircle, MoveRight, Star, ChevronDown, ChevronUp, Layers, Tag } from "lucide-react";
+import { X, Package, Edit2, Save, MoreVertical, ArrowRight, RotateCcw, Loader2, Search, Trash2, AlertCircle, CheckCircle, XCircle, CreditCard, ExternalLink, Truck, MapPin, PlusCircle, MoveRight, Star, ChevronDown, Layers } from "lucide-react";
 import { base44 } from "@/api/base44Client";
 import { openAlipayPopup, openAlipayBlankPopup } from "@/lib/alipayUtils";
 import { usePermissions } from "@/hooks/usePermissions";
@@ -20,11 +20,10 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import ShippingEditModal from "@/components/shippingpool/ShippingEditModal";
 import AdminShippingInfoPanel from "@/components/shippingpool/AdminShippingInfoPanel";
 import ShippingFeeBreakdown from "@/components/shippingpool/ShippingFeeBreakdown";
+import CustomsDeclarationDisplay from "@/components/shippingpool/CustomsDeclarationDisplay";
 import { ImageWithViewer } from "@/components/common/ImageViewer";
 import PaymentMethodSelector from "@/components/common/PaymentMethodSelector";
 import ImageUploader from "@/components/common/ImageUploader";
-import PaymentProofUploader from "@/components/shippingpool/PaymentProofUploader";
-import OrderDetailCard from "@/components/shippingpool/OrderDetailCard";
 import OrderDetailPanel from "@/components/shippingpool/OrderDetailPanel";
 import TransitShippedPanel from "@/components/shippingpool/TransitShippedPanel";
 import UserGroupHeader from "@/components/shippingpool/UserGroupHeader";
@@ -457,6 +456,22 @@ export default function ShippingPoolDetailModal({ pool: initialPool, isAdmin, cu
 
   const submitAddOrder = async (orderId) => {
     setAddingOrderId(orderId);
+
+    // 官方拼邮池（管理员建的空池）：走看板的入池接口，由后端同步订单状态与预出货快照
+    if (isAdmin && pool.is_admin_created && pool.consolidation_type === "transit") {
+      try {
+        await shippingPoolApi.officialMove({ pool_id: Number(pool.id), order_ids: [Number(orderId)] });
+        toast.success("已加入官方拼邮池");
+      } catch (err) {
+        persistentToastError(err?.response?.data?.message || "加入失败，请稍后重试");
+      } finally {
+        setAddingOrderId(null);
+        setShowAddOrder(false);
+        await refreshPool();
+        onUpdated?.();
+      }
+      return;
+    }
 
     const order = addableOrders.find(o => o.id === orderId);
 
@@ -1248,24 +1263,6 @@ export default function ShippingPoolDetailModal({ pool: initialPool, isAdmin, cu
 
   const status = STATUS_CONFIG[pool.status] || STATUS_CONFIG.pending;
 
-  // 发货后补付：池子已进入发货流程但运费未确认收款，用户仍可付款（付款只更新付款状态，不影响发货状态）
-  // 一个用户的付款记录算已付，需外层 payment_status 与 payment_method.payment_status 都为 "paid"
-  const isPaymentRecordPaid = (p) =>
-    p?.payment_status === "paid" && p?.payment_method?.payment_status === "paid";
-  // 全员已付清 = fee_breakdown_per_user 里每个用户都有 per_user_payments 记录且都已付（与管理端判定一致）
-  const allParticipantsPaid = () => {
-    const breakdowns = pool.fee_breakdown_per_user || [];
-    const payments = pool.per_user_payments || [];
-    if (breakdowns.length === 0) return false;
-    return breakdowns.every(b => {
-      const rec = payments.find(p => p.user_email === b.user_email);
-      return !!rec && isPaymentRecordPaid(rec);
-    });
-  };
-  const feeNotified = (pool.fee_breakdown_per_user || []).length > 0 || (parseFloat(pool.shipping_fee_jpy) || 0) > 0;
-  const postShipmentUnpaid = !isAdmin && ["ready_to_ship", "shipped", "delivered"].includes(pool.status) &&
-    !allParticipantsPaid() && feeNotified;
-
   const formatDateOnly = (dateString) => {
     if (!dateString) return '';
     const date = new Date(dateString);
@@ -1454,12 +1451,15 @@ export default function ShippingPoolDetailModal({ pool: initialPool, isAdmin, cu
 
           {/* Items list */}
           <div>
-            <details className="group">
-              <summary className="cursor-pointer text-sm font-semibold text-gray-700 flex items-center justify-between select-none">
-                <span>包裹清单 ({(pool.order_ids || []).length} 件)</span>
-                <ChevronDown className="w-4 h-4 text-gray-400 transition-transform group-open:rotate-180" />
+            <details className="group rounded-lg border border-gray-200 overflow-hidden">
+              <summary className="cursor-pointer select-none flex items-center justify-between px-3 py-2 bg-gray-50/60 hover:bg-gray-50 transition-colors">
+                <span className="flex items-center gap-1.5">
+                  <Package className="w-3.5 h-3.5 text-gray-500" />
+                  <span className="text-xs font-medium text-gray-600">包裹清单 ({(pool.order_ids || []).length} 件)</span>
+                </span>
+                <ChevronDown className="w-3.5 h-3.5 text-gray-400 transition-transform group-open:rotate-180" />
               </summary>
-              <div className="mt-2">
+              <div className="p-3 border-t border-gray-200">
             {orders.length > 0 ? (() => {
               // Group orders by user email; single-user pools render flat (no group header)
               const userEmails = [...new Set(orders.map(o => o.user_email || "__unknown__"))];
@@ -1884,7 +1884,7 @@ export default function ShippingPoolDetailModal({ pool: initialPool, isAdmin, cu
           </div>
 
           {/* Add more orders to this pool — users on their own pending pools; admins on any pending pool they created or that is non-private */}
-          {pool.status === "pending" && (isAdmin ? (!pool.is_private || pool.creator_email === currentUser?.email) : true) && (
+          {pool.status === "pending" && (isAdmin ? (pool.is_admin_created || !pool.is_private || pool.creator_email === currentUser?.email) : pool.consolidation_type !== "transit") && (
             <div>
               {/* Address/addon notice for non-admin users */}
               {!isAdmin && !showAddOrder && (() => {
@@ -1903,7 +1903,7 @@ export default function ShippingPoolDetailModal({ pool: initialPool, isAdmin, cu
                   );
                 }
               })()}
-              {pool.consolidation_type !== "transit" && (!showAddOrder ? (
+              {(isAdmin || pool.consolidation_type !== "transit") && (!showAddOrder ? (
                 <button
                   onClick={openAddOrder}
                   className="flex items-center gap-1.5 text-xs text-blue-600 hover:text-blue-800 border border-dashed border-blue-200 hover:border-blue-400 rounded-lg px-3 py-2 w-full justify-center transition-colors bg-blue-50/30 hover:bg-blue-50">
@@ -2165,17 +2165,24 @@ export default function ShippingPoolDetailModal({ pool: initialPool, isAdmin, cu
               const hasTransitAddr = pool.transit_location_name || (transitLoc && (transitLoc.address || transitLoc.province || transitLoc.country));
 
               // 按当前用户（管理员看全部）过滤 transit_shipping 记录
-              const visibleTransitRecords = (pool.transit_shipping || []).filter(t => t && (isAdmin || (currentUser?.email && t.user_email === currentUser.email)));
+              const visibleTransitRecords = (pool.transit_shipping || []).filter(
+                t => t && t.status !== 'cancelled' && (isAdmin || (currentUser?.email && t.user_email === currentUser.email))
+              );
 
               // 每条记录按自己的 transit_shipping_method 判断类型
               const isPickupOrStorageMethod = (m) => m === '__pickup__' || m === 'pickup' || m === '__storage__' || m === 'storage';
               const isStorageMethodOf = (m) => m === '__storage__' || m === 'storage';
-              // 普通快递记录：有 final_address 的显示"最终收货地址"
-              const transitRecords = visibleTransitRecords.filter(t => t.final_address && t.final_address.recipient_name);
+              // 普通快递记录：有 final_address 的显示"最终收货地址"（老订单预出货地址只有 label/country，也保留一块占位）
+              const transitRecords = visibleTransitRecords.filter(
+                t => t.final_address && !isPickupOrStorageMethod(t.transit_shipping_method)
+              );
               // 自取/暂存记录：transit_shipping_method 是 pickup/storage
               const pickupStorageRecords = visibleTransitRecords.filter(t => isPickupOrStorageMethod(t.transit_shipping_method));
 
-              if (!hasTransitAddr && transitRecords.length === 0 && pickupStorageRecords.length === 0) return null;
+              // 官方拼邮池没有 transit_shipping 记录，最终收货地址存在池本身（建池时填写）
+              const hasPoolAddress = !!(pool.recipient_name || pool.address_line1 || pool.city || pool.state || pool.country);
+
+              if (!hasTransitAddr && transitRecords.length === 0 && pickupStorageRecords.length === 0 && !hasPoolAddress) return null;
               return (
                 <div className="space-y-2">
                   {hasTransitAddr && (
@@ -2187,6 +2194,21 @@ export default function ShippingPoolDetailModal({ pool: initialPool, isAdmin, cu
                           {transitLoc.country ? `\n${transitLoc.country}` : ""}
                         </p>
                       )}
+                    </AddressCard>
+                  )}
+                  {hasPoolAddress && transitRecords.length === 0 && pickupStorageRecords.length === 0 && (
+                    <AddressCard title="最终收货地址">
+                      {pool.recipient_name && <p className="font-medium">{pool.recipient_name}</p>}
+                      {pool.recipient_phone && <p className="text-xs">{pool.recipient_phone}</p>}
+                      <p className="whitespace-pre-wrap">
+                        {pool.address_line1}{pool.address_line2 ? ` ${pool.address_line2}` : ""}
+                        {pool.address_line3 ? ` ${pool.address_line3}` : ""}<br />
+                        {pool.city && `${pool.city} `}
+                        {pool.state && `${pool.state} `}
+                        {pool.postal_code && `${pool.postal_code}`}<br />
+                        {pool.country}
+                      </p>
+                      {pool.shipping_method && <p className="text-xs text-blue-700">发货方式：{pool.shipping_method}</p>}
                     </AddressCard>
                   )}
                   {pickupStorageRecords.map((t, i) => {
@@ -2227,6 +2249,9 @@ export default function ShippingPoolDetailModal({ pool: initialPool, isAdmin, cu
                             <p className="text-xs text-blue-700">发货方式：{t.transit_shipping_method}</p>
                           )}
                           {renderFinalAddress(t.final_address)}
+                          {!t.final_address?.recipient_name && !t.final_address?.addr1 && (
+                            <p className="text-xs text-blue-500">用户预出货时未填写收件人 / 详细地址</p>
+                          )}
                         </div>
                       </details>
                     );
@@ -2237,20 +2262,40 @@ export default function ShippingPoolDetailModal({ pool: initialPool, isAdmin, cu
 
             // Non-transit: show pool-level recipient address
             const hasAddr = pool.recipient_name || pool.address_line1 || pool.city || pool.state || pool.country;
-            if (!hasAddr) return null;
+
+            // 报关单：只有单独发货（consolidation_type 为空）才展示，拼邮 / 中转地不展示
+            const customs = pool.customs_declaration;
+            const hasCustoms = !!(customs && Array.isArray(customs.items) && customs.items.some(it => it && it.name));
+            const showCustoms = !pool.consolidation_type && hasCustoms;
+
+            if (!hasAddr && !showCustoms) return null;
             return (
-              <AddressCard title="收货地址">
-                {pool.recipient_name && <p className="font-medium">{pool.recipient_name}</p>}
-                {pool.recipient_phone && <p className="text-xs">{pool.recipient_phone}</p>}
-                <p className="whitespace-pre-wrap">
-                  {pool.address_line1}{pool.address_line2 ? ` ${pool.address_line2}` : ""}
-                  {pool.address_line3 ? ` ${pool.address_line3}` : ""}<br />
-                  {pool.city && `${pool.city} `}
-                  {pool.state && `${pool.state} `}
-                  {pool.postal_code && `${pool.postal_code}`}<br />
-                  {pool.country}
-                </p>
-              </AddressCard>
+              <div className="space-y-2">
+                {hasAddr && (
+                  <AddressCard title="收货地址">
+                    {pool.recipient_name && <p className="font-medium">{pool.recipient_name}</p>}
+                    {pool.recipient_phone && <p className="text-xs">{pool.recipient_phone}</p>}
+                    <p className="whitespace-pre-wrap">
+                      {pool.address_line1}{pool.address_line2 ? ` ${pool.address_line2}` : ""}
+                      {pool.address_line3 ? ` ${pool.address_line3}` : ""}<br />
+                      {pool.city && `${pool.city} `}
+                      {pool.state && `${pool.state} `}
+                      {pool.postal_code && `${pool.postal_code}`}<br />
+                      {pool.country}
+                    </p>
+                  </AddressCard>
+                )}
+                {showCustoms && (
+                  <CustomsDeclarationDisplay
+                    orders={[{
+                      id: pool.pool_id,
+                      order_number: pool.pool_code,
+                      product_name: pool.title,
+                      customs_declaration: customs,
+                    }]}
+                  />
+                )}
+              </div>
             );
           })()}
 
@@ -2366,19 +2411,14 @@ export default function ShippingPoolDetailModal({ pool: initialPool, isAdmin, cu
             </div>
           )}
 
-          {/* User payment panel — shown when pool is awaiting_payment */}
-          {!isAdmin && (pool.status === "awaiting_payment" || pool.status === "awaiting_payment_confirmation" || postShipmentUnpaid) &&
+          {/* User payment panel — 只在发货前（待付款/待付款确认）显示；已进入发货流程后不再给付款入口 */}
+          {!isAdmin && (pool.status === "awaiting_payment" || pool.status === "awaiting_payment_confirmation") &&
           <div className="border border-orange-200 rounded-xl overflow-hidden">
               <div className="bg-orange-50 px-4 py-2.5 border-b border-orange-200 flex items-center gap-2">
                 <CreditCard className="w-4 h-4 text-orange-600" />
-                <span className="text-sm font-medium text-orange-700">{postShipmentUnpaid ? "包裹已发货 · 运费待补付" : "运费待付款"}</span>
+                <span className="text-sm font-medium text-orange-700">运费待付款</span>
               </div>
               <div className="p-4 space-y-3">
-                {postShipmentUnpaid && (
-                  <div className="bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 text-xs text-amber-700">
-                    ⚠️ 包裹已先行发出，运费尚未支付，请尽快补付。补付不影响发货/收货状态。
-                  </div>
-                )}
                 {/* Shipping info filled by admin */}
                 <div className="bg-gray-50 border border-gray-100 rounded-lg p-3 space-y-2.5 text-sm">
                   <p className="text-xs font-semibold text-gray-500 uppercase tracking-wide">发货信息</p>

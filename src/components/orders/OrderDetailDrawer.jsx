@@ -7,7 +7,6 @@ import { useState, useEffect } from "react";
 import { X, ExternalLink, MessageCircle, Truck, CheckCircle, CreditCard, Upload, Edit2, Package, Scissors } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import { ImageWithViewer } from "@/components/common/ImageViewer";
-import { base44 } from "@/api/base44Client";
 import { updateOrder, fetchShippingPools, tenantEntity } from "@/lib/tenantApi";
 import { usePermissions } from "@/hooks/usePermissions";
 import { Button } from "@/components/ui/button";
@@ -24,6 +23,10 @@ export default function OrderDetailDrawer({ order, currentUser, initialUserPrefe
   const { can } = usePermissions();
   const canNotifyShipment = can("shipping:notify_shipment");
   const canEditShipmentRequest = can("shipping:edit_shipment_request");
+  // 官方拼邮计划中的订单（已入库、未入池）：通知发货入口由管理员在看板统一处理
+  const inOfficialPoolPlan = order?.pre_shipment?.consType === "official_pool"
+    && !order?.consolidation_pool_id
+    && ["submitted", "pending_payment", "staged", "consumed"].includes(order?.pre_shipment_status);
   const [showMessages, setShowMessages] = useState(true);
   const [confirmingDelivered, setConfirmingDelivered] = useState(false);
   const [contactInfo, setContactInfo] = useState(initialUserPreference?.contact_info || "");
@@ -71,17 +74,22 @@ export default function OrderDetailDrawer({ order, currentUser, initialUserPrefe
         .catch(() => {});
     }
 
-    // Fetch user profile map for message displays only if not pre-supplied by parent
+    // 用户展示信息直接用订单自带字段，避免调用不存在的 getTenantUsers 接口
     if (Object.keys(initialUserProfileMap).length === 0) {
-      base44.functions.invoke('getTenantUsers', {})
-        .then(r => {
-          const profileMap = {};
-          (r.data?.users || []).forEach(u => {
-            if (u.email) profileMap[u.email] = { display_name: u.display_name || u.full_name || null, avatar_url: u.avatar_url || null };
-          });
-          setUserProfileMap(profileMap);
-        })
-        .catch(() => {});
+      const fallback = {};
+      if (order.user_email) {
+        fallback[order.user_email] = {
+          display_name: order.user_name || order.user_email.split('@')[0],
+          avatar_url: order.user_avatar || null,
+        };
+      }
+      if (currentUser?.email) {
+        fallback[currentUser.email] = {
+          display_name: currentUser.full_name || currentUser.display_name || currentUser.email.split('@')[0],
+          avatar_url: currentUser.avatar_url || null,
+        };
+      }
+      setUserProfileMap(fallback);
     }
   }, [currentUser.email, order.order_status]);
 
@@ -166,16 +174,20 @@ export default function OrderDetailDrawer({ order, currentUser, initialUserPrefe
                 </div>
               </div>
             )}
-            {order.paid_amount > 0 && (
-              <div className="bg-green-50 rounded-lg p-3">
-                <div className="text-xs text-gray-400">已付金额</div>
-                <div className="font-medium text-green-700">
-                  {order.prepayment_currency === "JPY"
-                    ? `${Math.round(order.paid_amount).toLocaleString()} yen`
-                    : `${order.prepayment_currency} ${Math.round(order.paid_amount)}`}
+            {Number(order.paid_amount) > 0 && (() => {
+              const paidCurrency = order.prepayment_currency || order.payment_currency || order.payment_currency_type || "JPY";
+              const paidValue = Number(order.paid_amount) || 0;
+              // 日元取整，外币保留两位小数（避免 0.26 被 Math.round 成 0）
+              const paidText = paidCurrency === "JPY"
+                ? `${Math.round(paidValue).toLocaleString()} yen`
+                : `${paidCurrency} ${paidValue.toFixed(2)}`;
+              return (
+                <div className="bg-green-50 rounded-lg p-3">
+                  <div className="text-xs text-gray-400">已付金额</div>
+                  <div className="font-medium text-green-700">{paidText}</div>
                 </div>
-              </div>
-            )}
+              );
+            })()}
             {order.balance_credit > 0 && (
               <div className="bg-blue-50 rounded-lg p-3">
                 <div className="text-xs text-gray-400">余额（可抵运费）</div>
@@ -379,7 +391,7 @@ export default function OrderDetailDrawer({ order, currentUser, initialUserPrefe
 
           {/* Action buttons */}
           <div className="space-y-2 pt-1">
-            {status === "payment_pending" && order.payment_status !== "awaiting_confirmation" && (
+            {status === "payment_pending" && order.payment_status !== "awaiting_confirmation" && order.payment_status !== "deferred" && order.payment_mode !== "deferred" && (
               <>
                 {(order?.payment_due_date || order?.payment_deadline) && (
                   <div className="text-xs text-orange-600 text-center">
@@ -392,13 +404,18 @@ export default function OrderDetailDrawer({ order, currentUser, initialUserPrefe
                 </Button>
               </>
             )}
+            {status === "payment_pending" && (order.payment_status === "deferred" || order.payment_mode === "deferred") && (
+              <div className="rounded-md bg-amber-50 border border-amber-200 px-3 py-2 text-xs text-amber-700">
+                后付款订单：货款将在支付国际运费时一并结算，无需单独付款。
+              </div>
+            )}
             {USER_CAN_RESUBMIT_PROOF_STATUSES.includes(status) && (
               <Button className="w-full bg-orange-600 hover:bg-orange-700 text-sm"
                 onClick={() => setShowPayment(true)}>
                 <Upload className="w-4 h-4 mr-2" />重新提交付款凭证
               </Button>
             )}
-            {status === "in_warehouse" && canNotifyShipment && (
+            {status === "in_warehouse" && canNotifyShipment && !inOfficialPoolPlan && (
               <Button className="w-full bg-teal-600 hover:bg-teal-700 text-sm"
                 onClick={() => setShowShipment(true)}>
                 <Truck className="w-4 h-4 mr-2" />通知发货

@@ -11,8 +11,6 @@ export default function PaymentSection({
   settings,
   canPrePay,
   canFullPay,
-  canDeferredPay,
-  canApplyCredit,
   userCredit,
   calculated
 }) {
@@ -54,7 +52,7 @@ export default function PaymentSection({
             </button>
           )}
           
-          {canDeferredPay && settings.deferred_payment_enabled && (
+          {settings.deferred_payment_enabled && (
             <button
               type="button"
               onClick={() => setPaymentMode("deferred")}
@@ -73,7 +71,7 @@ export default function PaymentSection({
           )}
 
           {/* 记账选项 */}
-          {canApplyCredit && userCredit?.credit_enabled && userCredit?.credit_cycle === 'weekly' && (
+          {userCredit?.credit_enabled && userCredit?.credit_cycle === 'weekly' && (
             <button
               type="button"
               onClick={() => setPaymentMode("credit_weekly")}
@@ -90,7 +88,7 @@ export default function PaymentSection({
             </button>
           )}
           
-          {canApplyCredit && userCredit?.credit_enabled && userCredit?.credit_cycle === 'monthly' && (
+          {userCredit?.credit_enabled && userCredit?.credit_cycle === 'monthly' && (
             <button
               type="button"
               onClick={() => setPaymentMode("credit_monthly")}
@@ -109,27 +107,37 @@ export default function PaymentSection({
         </div>
 
         {/* 记账额度信息 */}
-        {(paymentMode === "credit_weekly" || paymentMode === "credit_monthly") && userCredit && (
+        {(paymentMode === "credit_weekly" || paymentMode === "credit_monthly") && userCredit && (() => {
+          // 开启预付款时，记账金额按预付款比例折算（预付款决定时机与比例，记账只是付款方式）
+          const creditBillingJpy = calculated
+            ? (settings?.prepay_enabled ? (calculated.prepayJpy || 0) : (calculated.totalJpy || 0))
+            : 0;
+          const creditBillingLabel = settings?.prepay_enabled
+            ? `预付款 ${calculated?.prepayRate || 80}%`
+            : "全额";
+          const notEnough = calculated && creditBillingJpy > Math.max(0, Number(userCredit.credit_balance_jpy || 0));
+          return (
           <div className={`border rounded-lg px-3 py-2.5 text-xs space-y-1 ${
-            calculated && calculated.totalJpy > Math.max(0, (userCredit.credit_limit_jpy || 0) - (userCredit.credit_balance_jpy || 0)) 
+            notEnough
               ? "bg-orange-50 border-orange-200 text-orange-800" 
               : "bg-blue-50 border-blue-100 text-blue-700"
           }`}>
-            <p>当前欠款：<span className="font-bold">¥{(userCredit.credit_balance_jpy || 0).toLocaleString()}</span></p>
+            <p>当前欠款：<span className="font-bold">¥{Math.max(0, (userCredit.credit_limit_jpy || 0) - (userCredit.credit_balance_jpy || 0)).toLocaleString()}</span></p>
             <p>欠款上限：¥{(userCredit.credit_limit_jpy || 0).toLocaleString()}</p>
-            <p>剩余可用额度：<span className="font-bold">¥{Math.max(0, (userCredit.credit_limit_jpy || 0) - (userCredit.credit_balance_jpy || 0)).toLocaleString()}</span></p>
+            <p>剩余可用额度：<span className="font-bold">¥{(userCredit.credit_balance_jpy || 0).toLocaleString()}</span></p>
             {userCredit.credit_next_due_date && <p>下次结帐日：{userCredit.credit_next_due_date}</p>}
             {calculated && (
-              <p className="font-medium">本次将记账：¥{calculated.totalJpy.toLocaleString()} JPY（全额）</p>
+              <p className="font-medium">本次将记账：¥{Number(creditBillingJpy).toLocaleString()} JPY（{creditBillingLabel}）</p>
             )}
-            {calculated && calculated.totalJpy > Math.max(0, (userCredit.credit_limit_jpy || 0) - (userCredit.credit_balance_jpy || 0)) && (
+            {notEnough && (
               <p className="font-semibold flex items-center gap-1">
                 <AlertTriangle className="w-3.5 h-3.5" />
-                额度不足，提交后将自动改为后付款方式
+                额度不足，请改用其他付款方式
               </p>
             )}
           </div>
-        )}
+          );
+        })()}
 
         {/* 支付方式选择 */}
         {(paymentMode === "prepay" || paymentMode === "fullpay") && paymentMethods.length > 0 && (

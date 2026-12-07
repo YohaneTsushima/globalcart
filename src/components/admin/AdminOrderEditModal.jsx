@@ -3,12 +3,11 @@
  * Full admin workflow panel for a single order.
  * Covers all status transitions per the new order flow.
  */
-import { useState, useEffect, useRef } from "react";
-import ReactMarkdown from "react-markdown";
+import { useState, useEffect, useMemo, useRef } from "react";
 import { base44 } from "@/api/base44Client";
 import { updateOrder, tenantEntity, updateTenantOrder } from "@/lib/tenantApi";
 import { usePermissions } from "@/hooks/usePermissions";
-import { X, ExternalLink, Copy, Loader2, CheckCircle, AlertTriangle, MessageCircle, Package, Send, Layers, Scissors, GitBranch, GitPullRequest, Lock, Zap } from "lucide-react";
+import { X, ExternalLink, Copy, Loader2, CheckCircle, MessageCircle, Package, Send, Scissors, GitBranch, GitPullRequest, Lock, Zap } from "lucide-react";
 import ImageUploader from "@/components/common/ImageUploader";
 import { ImageWithViewer } from "@/components/common/ImageViewer";
 import { Button } from "@/components/ui/button";
@@ -40,6 +39,40 @@ const ALL_STATUSES = [
   { v: "delivered", l: "已收货" },
   { v: "cancelled", l: "已取消" },
 ];
+
+// 与用户端 OrderDetailPanel 保持一致：支付方式中文名
+const PAYMENT_METHOD_LABELS = {
+  alipay: "支付宝", wechatpay: "微信支付", paypay: "PayPay",
+  paypal: "PayPal", credit_card: "信用卡", bank_transfer: "银行转账", other: "其他",
+};
+
+// 金额展示：JPY 取整 + 后缀，其它币种保留两位
+function formatMoney(amount, currency) {
+  if (amount === null || amount === undefined || amount === "") return "-";
+  const num = Number(amount);
+  if (!Number.isFinite(num) || num === 0) return currency === "JPY" || !currency ? "-" : `${currency} 0`;
+  if (!currency || currency === "JPY") return `${Math.round(num).toLocaleString()} JPY`;
+  return `${currency} ${num % 1 === 0 ? num : num.toFixed(2)}`;
+}
+
+// 商品链接按「单独成行的 ---」分组；每组会成为一张订单
+function splitProductLink(text) {
+  if (!text) return [];
+  const sections = [];
+  let current = [];
+  for (const line of String(text).split(/\r?\n/)) {
+    if (/^-{3,}$/.test(line.trim())) {
+      const section = current.join("\n").trim();
+      if (section) sections.push(section);
+      current = [];
+    } else {
+      current.push(line);
+    }
+  }
+  const last = current.join("\n").trim();
+  if (last) sections.push(last);
+  return sections;
+}
 
 export default function AdminOrderEditModal({ order, initialItemSizeTemplates, onClose, onSaved, onOpenPool, shippingPools = [], currentUser = null, userProfileMap = {} }) {
   const { can, isAdmin } = usePermissions();
@@ -106,6 +139,9 @@ export default function AdminOrderEditModal({ order, initialItemSizeTemplates, o
   const [splitResult, setSplitResult] = useState(null); // { child_count, children }
   // Child orders (fetched for -00 purchased orders)
   const [childOrders, setChildOrders] = useState(null);
+
+  // 商品链接按 --- 分组后的结果
+  const splitSections = useMemo(() => splitProductLink(order.product_link), [order.product_link]);
 
   // Post-warehouse split request approval state
   const [approvingSplit, setApprovingSplit] = useState(false);
@@ -183,25 +219,23 @@ export default function AdminOrderEditModal({ order, initialItemSizeTemplates, o
     };
   }, []);
 
-  // Fetch child orders for purchased -00 parent orders
+  // Fetch child orders for split parents
   useEffect(() => {
-    if (order.split_index !== -1 || !order.has_split_marker) return;
-    // If already purchased as a split order, load child orders
-    if (order.order_status === 'purchased' && order.order_number?.includes(' - 00')) {
-      tenantEntity.list('Order', { parent_order_id: order.id })
-        .then(children => setChildOrders(children || []))
-        .catch(() => {});
-    }
-  }, [order.id, order.order_status]);
+    if (order.split_index !== 0) return;
+    base44.functions.invoke('order/info/splitChildren', { id: String(order.id) })
+      .then(res => setChildOrders(res?.data || []))
+      .catch(() => {});
+  }, [order.id, order.split_index]);
 
   // ── Split order handler ──
   const handleSplitOrder = async () => {
-    if (!window.confirm(`确认将此订单拆分为 ${(order.split_sections || []).length} 个子订单？此操作不可撤销。`)) return;
+    if (splitSections.length < 2) return;
+    if (!window.confirm(`确认将此订单拆分为 ${splitSections.length} 个订单（1 个主订单 + ${splitSections.length - 1} 个子订单）？此操作不可撤销。`)) return;
     setSplitting(true);
-    const res = await base44.functions.invoke('splitTenantOrder', {
-      orderId: order.id,
-      purchaseScreenshotUrl: purchaseScreenshot || order.purchase_screenshot_url || null,
-      adminNote: form.admin_note,
+    const res = await base44.functions.invoke('order/info/splitOrder', {
+      order_id: order.id,
+      purchase_screenshot_url: purchaseScreenshot || order.purchase_screenshot_url || null,
+      admin_note: form.admin_note,
     });
     setSplitting(false);
     if (res.data?.success) {
@@ -308,69 +342,69 @@ export default function AdminOrderEditModal({ order, initialItemSizeTemplates, o
   // purchased → in_warehouse
   const handleMarkInWarehouse = async ({ andOpenPool = false } = {}) => {
     setSaving(true);
-    // const updates = {
-    //   order_status: "in_warehouse",
-    //   storage_time: new Date().toISOString().split("T")[0],
-    //   admin_note: form.admin_note,
-    //   notice_key: 'order_in_warehouse'
-    // };
+
     const selectedTemplate = itemSizeTemplates.find(t => t.id === selectedSizeId);
 
-    const updates = [{
-      id: order.id,
-      data: {
-        admin_note: form.admin_note,
-        storage_image: arrivalPhoto ? arrivalPhoto : '',
-        weight_g: form.weight_g ? parseFloat(form.weight_g) : 0,
-        item_size_template_id: selectedTemplate ? selectedTemplate.id : null,
-        item_size_title: selectedTemplate ? selectedTemplate.title : null,
-        item_size_extra_fee: selectedTemplate ? selectedTemplate.extra_fee : null,
-        item_size_fee_currency: selectedTemplate ? selectedTemplate.fee_currency : null,
-      }
-    }];
+    const data = {
+      admin_note: form.admin_note,
+      storage_image: arrivalPhoto ? arrivalPhoto : '',
+      weight_g: form.weight_g ? parseFloat(form.weight_g) : 0,
+      item_size_template_id: selectedTemplate ? selectedTemplate.id : null,
+      item_size_title: selectedTemplate ? selectedTemplate.title : null,
+      item_size_extra_fee: selectedTemplate ? selectedTemplate.extra_fee : null,
+      item_size_fee_currency: selectedTemplate ? selectedTemplate.fee_currency : null,
+    };
 
-    // if (arrivalPhoto) updates.storage_image = arrivalPhoto;
-    // if (form.weight_g) updates.weight_g = parseFloat(form.weight_g);
-    // if (selectedSizeId) {
-    //   const selectedTemplate = itemSizeTemplates.find(t => t.id === selectedSizeId);
-    //   if (selectedTemplate) {
-    //     updates.item_size_template_id = selectedTemplate.id;
-    //     updates.item_size_title = selectedTemplate.title;
-    //     updates.item_size_extra_fee = selectedTemplate.extra_fee;
-    //     updates.item_size_fee_currency = selectedTemplate.fee_currency;
-    //   }
-    // }
+    try {
+      if (andOpenPool) {
+        // 「确认入库并查看发货申请」：入库 + 按预出货快照建池，后端同一事务，
+        // 任何一步失败都会回滚，订单保持点击前的状态（通常是 purchased）。
+        const res = await base44.functions.invoke('order/info/autoCreatePreShipmentPool', {
+          id: order.id,
+          data
+        });
+        const payload = res?.data || {};
+        const poolId = payload.pool_id || null;
 
-    // console.log(updates)
-    // setSaving(false);
-    // return ;
-    // const result = await updateOrder(order.id, updates);
-    const result = await updateTenantOrder('order/info/handleMarkInWarehouse', updates);
-    if (!result) {
-      setSaving(false);
-      return;
-    }
-
-    // If order has pre_shipment, trigger pool creation
-    if (order.pre_shipment && !order.pre_shipment.pool_created) {
-      const poolRes = await base44.functions.invoke('autoCreatePreShipmentPool', { order_id: order.id });
-      const poolId = poolRes?.data?.pool_id || null;
-      const isOfficialPool = poolRes?.data?.is_official_pool || false;
-      if (andOpenPool && poolId) {
         savedRef.current = true;
-        onSaved();
-        onOpenPool?.(poolId, isOfficialPool);
-        return;
-      }
-      if (poolId) {
-        setWarehouseDone({ poolId, isOfficialPool });
-        setSaving(false);
-        return;
-      }
-    }
 
-    savedRef.current = true;
-    onSaved();
+        if (poolId) {
+          if (onOpenPool) {
+            onSaved();
+            onOpenPool(poolId, payload.is_official_pool || false);
+            return;
+          }
+          setWarehouseDone({ poolId, isOfficialPool: payload.is_official_pool || false });
+          return;
+        }
+
+        if (payload.is_official_pool) {
+          toast.success('已入库，订单已进入官方拼邮暂存区');
+          onSaved();
+          return;
+        }
+
+        onSaved();
+        return;
+      }
+
+      // 普通入库：只入库，不建池（预出货若已提交，会由后端标记为已消费）
+      const result = await updateTenantOrder('order/info/handleMarkInWarehouse', [{ id: order.id, data }]);
+      if (!result) {
+        return;
+      }
+
+      savedRef.current = true;
+      onSaved();
+    } catch (error) {
+      const message = error?.response?.data?.message
+        || error?.data?.message
+        || error?.message
+        || '操作失败，请稍后重试';
+      toast.error(message);
+    } finally {
+      setSaving(false);
+    }
   };
 
   // notified_shipment → shipping_fee_pending
@@ -472,41 +506,39 @@ export default function AdminOrderEditModal({ order, initialItemSizeTemplates, o
           {/* ───────── ACTIONS TAB ───────── */}
           {tab === "actions" && (
             <div className="space-y-4">
-              {/* Order info summary */}
-              <div className="grid grid-cols-2 gap-2 text-xs">
-                {order.estimated_jpy > 0 && (
-                  <div className="bg-gray-50 rounded-lg p-2.5">
-                    <div className="text-gray-400">日元报价</div>
-                    <div className="font-medium">¥{order.estimated_jpy?.toLocaleString()}</div>
+              {/* 概览卡片：与用户端 OrderDetailPanel 保持一致 */}
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                <div className="bg-blue-50 border border-blue-100 rounded-lg p-3">
+                  <div className="text-xs text-blue-600 mb-1">日元货款</div>
+                  <div className="text-lg font-bold text-blue-700">
+                    {formatMoney(order.estimated_jpy, "JPY")}
                   </div>
-                )}
-                {order.prepayment_amount > 0 && (
-                  <div className="bg-gray-50 rounded-lg p-2.5">
-                    <div className="text-gray-400">预付款</div>
-                    <div className="font-medium">{cur === "JPY" ? `${Math.round(order.prepayment_amount).toLocaleString()} yen` : (() => { const num = parseFloat(order.prepayment_amount); const d = num % 1 === 0 ? String(num) : String(parseFloat(num.toFixed(2))); return `${cur} ${d}`; })()}</div>
-                  </div>
-                )}
-                {order.paid_amount > 0 && (
-                  <div className="bg-green-50 rounded-lg p-2.5">
-                    <div className="text-gray-400">已付金额</div>
-                    <div className="font-medium text-green-700">{cur === "JPY" ? `${Math.round(order.paid_amount).toLocaleString()} yen` : (() => { const num = parseFloat(order.paid_amount); const d = num % 1 === 0 ? String(num) : String(parseFloat(num.toFixed(2))); return `${cur} ${d}`; })()}</div>
-                  </div>
-                )}
-                {order.balance_credit > 0 && (
-                  <div className="bg-blue-50 rounded-lg p-2.5">
-                    <div className="text-gray-400">余额</div>
-                    <div className="font-medium text-blue-700">{cur === "JPY" ? `${Math.round(order.balance_credit).toLocaleString()} yen` : (() => { const num = parseFloat(order.balance_credit); const d = num % 1 === 0 ? String(num) : String(parseFloat(num.toFixed(2))); return `${cur} ${d}`; })()}</div>
-                  </div>
-                )}
-              </div>
-
-              {/* Payment method */}
-              {order.payment_method && (
-                <div className="bg-gray-50 rounded-lg p-2.5 text-xs">
-                  <div className="text-gray-400">付款方式</div>
-                  <div className="font-medium">{{ alipay: "支付宝", wechatpay: "微信支付", paypay: "PayPay", paypal: "PayPal", credit_card: "信用卡", bank_transfer: "银行转账", other: "其他" }[order.payment_method] || order.payment_method}</div>
                 </div>
-              )}
+                <div className="bg-green-50 border border-green-100 rounded-lg p-3">
+                  <div className="text-xs text-green-600 mb-1">已付金额</div>
+                  <div className="text-lg font-bold text-green-700">
+                    {formatMoney(order.paid_amount, order.payment_currency)}
+                  </div>
+                </div>
+                <div className="bg-purple-50 border border-purple-100 rounded-lg p-3">
+                  <div className="text-xs text-purple-600 mb-1">
+                    {order.payment_mode === "fullpay_once" ? "日元货款总额" : "预付款"}
+                  </div>
+                  <div className="text-lg font-bold text-purple-700">
+                    {order.payment_mode === "fullpay_once"
+                      ? formatMoney(order.full_payment_amount, "JPY")
+                      : formatMoney(order.prepayment_amount_jpy, "JPY")}
+                  </div>
+                </div>
+                <div className="bg-orange-50 border border-orange-100 rounded-lg p-3">
+                  <div className="text-xs text-orange-600 mb-1">支付方式</div>
+                  <div className="text-sm font-bold text-orange-700">
+                    {order.order_status === "payment_pending"
+                      ? "-"
+                      : PAYMENT_METHOD_LABELS[order.payment_method] || order.payment_method || "-"}
+                  </div>
+                </div>
+              </div>
 
               {/* All uploaded images */}
               {(order.product_image_url || order.payment_proof_url || order.purchase_screenshot_url || order.storage_image) && (
@@ -728,33 +760,33 @@ export default function AdminOrderEditModal({ order, initialItemSizeTemplates, o
                       id="order-purchase-screenshot"
                     />
                     {/* Split marker preview */}
-                    {order.has_split_marker && (order.split_sections || []).length > 1 && !splitResult && (
+                    {order.has_split_marker && splitSections.length > 1 && !splitResult && (
                       <div className="bg-indigo-50 border border-indigo-200 rounded-lg px-3 py-2.5 space-y-1.5">
                         <div className="flex items-center gap-1.5 text-xs font-medium text-indigo-700">
                           <Scissors className="w-3.5 h-3.5" />
-                          检测到 {order.split_sections.length} 组商品链接（拆单标记）
+                          检测到 {splitSections.length} 组商品链接（拆单标记）
                         </div>
                         <div className="text-xs text-indigo-600 space-y-1">
-                          {order.split_sections.map((sec, i) => (
+                          {splitSections.map((sec, i) => (
                             <div key={i} className="truncate">
                               <span className="font-medium">第 {i+1} 批：</span>
                               {sec.split('\n')[0].slice(0, 50)}{sec.length > 50 ? '…' : ''}
                             </div>
                           ))}
                         </div>
-                        <p className="text-xs text-indigo-400">购买完成后可点击「下单并拆分」，将生成 {order.split_sections.length} 个子订单，货款平均分配</p>
+                        <p className="text-xs text-indigo-400">购买完成后可点击「下单并拆分」：第一组留在主订单，其余每组生成一张子订单，货款平分（除不尽的余数补到主订单）</p>
                       </div>
                     )}
                     {splitResult && (
                       <div className="bg-green-50 border border-green-200 rounded-lg px-3 py-2 text-xs text-green-700">
-                        ✓ 已拆分为 {splitResult.child_count} 个子订单
+                        ✓ 已拆分为 {splitResult.child_count} 个子订单（主订单保留第一组商品）
                         {(splitResult.children || []).map(c => (
                           <div key={c.id} className="mt-0.5 font-mono">{c.order_number}</div>
                         ))}
                       </div>
                     )}
                     <div className="flex gap-2 flex-wrap">
-                      {order.has_split_marker && (order.split_sections || []).length > 1 && !splitResult ? (
+                      {order.has_split_marker && splitSections.length > 1 && !splitResult ? (
                         <Button size="sm" className="flex-1 bg-indigo-600 hover:bg-indigo-700 text-xs"
                           onClick={handleSplitOrder} disabled={splitting || saving || !canPlaceOrder}>
                           {splitting ? <><Loader2 className="w-3.5 h-3.5 animate-spin mr-1" />拆分中...</> : <><GitBranch className="w-3.5 h-3.5 mr-1" />下单并拆分</>}
@@ -862,7 +894,7 @@ export default function AdminOrderEditModal({ order, initialItemSizeTemplates, o
                   )}
 
                   {/* Child orders quick-warehouse list (for -00 split parent) */}
-                  {order.split_index === -1 && childOrders && childOrders.length > 0 && (
+                  {order.has_split_marker && order.split_index === 0 && childOrders && childOrders.length > 0 && (
                     <div className="border border-indigo-100 rounded-lg bg-indigo-50 p-2.5 space-y-1.5">
                       <div className="text-xs font-medium text-indigo-700 flex items-center gap-1.5">
                         <GitBranch className="w-3.5 h-3.5" />子订单快捷入库（{childOrders.length} 个）
@@ -884,15 +916,14 @@ export default function AdminOrderEditModal({ order, initialItemSizeTemplates, o
                                 type="button"
                                 className="text-teal-600 hover:text-teal-800 text-xs underline whitespace-nowrap"
                                  onClick={async () => {
-                                   const result = await updateOrder(child.id, {
-                                     order_status: 'in_warehouse',
-                                     in_warehouse_date: new Date().toISOString().split('T')[0],
-                                   });
+                                   const result = await updateTenantOrder('order/info/handleMarkInWarehouse', [
+                                     { id: String(child.id), data: { weight_g: child.weight_g || 100 } },
+                                   ]);
                                    if (!result) {
                                      return;
                                    }
-                                   const updated = await tenantEntity.list('Order', { parent_order_id: order.id });
-                                   setChildOrders(updated || []);
+                                   const reloaded = await base44.functions.invoke('order/info/splitChildren', { id: String(order.id) });
+                                   setChildOrders(reloaded?.data || []);
                                  }}
                               >
                                 入库
@@ -917,13 +948,21 @@ export default function AdminOrderEditModal({ order, initialItemSizeTemplates, o
                           发货方式：<strong>
                             {order.pre_shipment.consType === 'transit' 
                               ? `中转地发货 (${order.pre_shipment.transit_location_name || '未指定'})`
-                              : order.pre_shipment.consType === 'official'
+                              : order.pre_shipment.consType === 'official_pool'
                               ? '官方拼邮'
                               : '直接发货'}
                           </strong>
                         </div>
                         {order.pre_shipment.shipping_method && <div>运输方式：<strong>{order.pre_shipment.shipping_method}</strong></div>}
-                        {order.pre_shipment.scheduled_ship_date && <div>计划发货：<strong>{order.pre_shipment.scheduled_ship_date}</strong></div>}
+                        {order.pre_shipment.scheduled_ship_date && (
+                          <div>
+                            计划发货：<strong>
+                              {order.pre_shipment.scheduled_ship_date === '__asap__'
+                                ? '尽快'
+                                : order.pre_shipment.scheduled_ship_date}
+                            </strong>
+                          </div>
+                        )}
                         {order.pre_shipment.user_note && <div>备注：{order.pre_shipment.user_note}</div>}
                         {/* Note images */}
                         {(order.pre_shipment.note_image_urls || []).length > 0 && (
@@ -969,7 +1008,7 @@ export default function AdminOrderEditModal({ order, initialItemSizeTemplates, o
                   ) : (
                     <Button size="sm" className="w-full bg-teal-600 hover:bg-teal-700 text-xs"
                       onClick={() => handleMarkInWarehouse({ andOpenPool: false })} disabled={saving || !canWarehouseIn}>
-                      {order.split_index === -1 ? "✓ 父订单确认入库（-00 单）" : "✓ 确认入库"}
+                      {order.has_split_marker && order.split_index === 0 ? "✓ 父订单确认入库（-00 单）" : "✓ 确认入库"}
                     </Button>
                   )}
                 </div>
@@ -1430,7 +1469,7 @@ export default function AdminOrderEditModal({ order, initialItemSizeTemplates, o
                         onClick={async () => {
                           setRecalcingBalance(true);
                           setBalanceRecalcResult(null);
-                          const res = await base44.functions.invoke("recalculateOrderBalance", { order_id: order.id });
+                          const res = await base44.functions.invoke("order/info/recalculateBalance", { id: String(order.id) });
                           setRecalcingBalance(false);
                           if (res.data?.success) {
                             setBalanceRecalcResult(res.data);

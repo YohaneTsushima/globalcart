@@ -2,7 +2,6 @@ import { useState, useEffect } from "react";
 import { Link } from "react-router-dom";
 import { createPageUrl } from "@/utils";
 import { base44 } from "@/api/base44Client";
-import { userPrefApi } from "@/lib/tenantApi";
 import { useCurrentUser } from "@/hooks/useCurrentUser";
 import { useAuth } from "@/lib/AuthContext";
 import { usePermissions } from "@/hooks/usePermissions";
@@ -11,7 +10,7 @@ import { User, Save, Palette, Archive, Lock, ExternalLink } from "lucide-react";
 import AvatarEditor from "@/components/common/AvatarEditor";
 import NavbarExchangeRateManager from "@/components/admin/NavbarExchangeRateManager";
 import ThemeSelector from "@/components/common/ThemeSelector";
-import CreditPanel from "@/components/user/CreditPanel";
+import CreditRepaymentCard from "@/components/user/CreditRepaymentCard";
 import UserRolePermissionsCard from "@/components/user/UserRolePermissionsCard";
 import ContactInfoCard from "@/components/profile/ContactInfoCard";
 import PreferenceSettingsCard from "@/components/profile/PreferenceSettingsCard";
@@ -23,7 +22,6 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Input } from "@/components/ui/input";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
-import { toast } from "sonner";
 
 export default function UserPreferences() {
   const { user } = useCurrentUser();
@@ -57,7 +55,7 @@ export default function UserPreferences() {
     ROLE_USER:      { label: "用户",       color: "bg-gray-100 text-gray-600" },
   };
 
-  // Detect return from Alipay credit payment and trigger CreditPanel refresh
+  // 支付宝还款返回时刷新记账卡片
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     if (params.get('credit_paid') === '1') {
@@ -184,6 +182,9 @@ export default function UserPreferences() {
         </Card>
       )}
 
+      {/* 记账还款（有欠款时显示） */}
+      <CreditRepaymentCard refreshKey={creditRefreshKey} />
+
       {/* 等级与权限 */}
       <UserRolePermissionsCard />
 
@@ -269,9 +270,6 @@ export default function UserPreferences() {
           </div>
         </CardContent>
       </Card>
-
-      {/* 记账结算 */}
-      <CreditPanel refreshKey={creditRefreshKey} />
 
       <Button className="w-full bg-red-600 hover:bg-red-700" onClick={handleSave} disabled={saving}>
         <Save className="w-4 h-4 mr-2" />

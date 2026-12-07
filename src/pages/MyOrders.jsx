@@ -4,13 +4,15 @@ import PaginationBar from "@/components/common/PaginationBar";
 import { base44 } from "@/api/base44Client";
 import { useCurrentUser } from "@/hooks/useCurrentUser";
 
-import { Package, RefreshCw, Search, CreditCard, Truck, CheckCircle, ChevronUp, ChevronDown, ChevronsUpDown, AlertCircle, Archive, ArchiveRestore, RotateCcw, Zap, X, Loader2 } from "lucide-react";
+import { Package, RefreshCw, Search, CreditCard, Truck, CheckCircle, ChevronUp, ChevronDown, ChevronsUpDown, AlertCircle, Archive, ArchiveRestore, RotateCcw, Zap, X, Loader2, Scissors, FileText, Upload } from "lucide-react";
 import { useNavigate } from "react-router-dom";
+import { createPageUrl } from "@/utils";
 import { usePermissions } from "@/hooks/usePermissions";
 import { Textarea } from "@/components/ui/textarea";
 import { ImageWithViewer } from "@/components/common/ImageViewer";
 import BulkPaymentModal from "@/components/orders/BulkPaymentModal";
-import { matchStoreTagResult } from "@/lib/onlineStoreTag";
+import StorageStatusBadge from "@/components/orders/StorageStatusBadge";
+import { resolveStoreTag } from "@/lib/onlineStoreTag";
 import { getPreferredLocale } from "@/lib/LocaleContext";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -23,6 +25,7 @@ import OrderDetailPanel from "@/components/orders/OrderDetailPanel";
 import ColumnCustomizer from "@/components/orders/ColumnCustomizer";
 import PaymentModal from "@/components/orders/PaymentModal";
 import UserNotifyShipmentModal from "@/components/orders/UserNotifyShipmentModal";
+import SplitAfterWarehouseModal from "@/components/orders/SplitAfterWarehouseModal";
 import TransitNotifyShipmentModal from "@/components/orders/TransitNotifyShipmentModal";
 import { getNotifyShipmentCache, setNotifyShipmentCache } from "@/lib/notifyShipmentCache";
 import ShippingEditModal from "@/components/shippingpool/ShippingEditModal";
@@ -37,6 +40,37 @@ import { persistentToastError } from "@/lib/toastUtils.jsx";
 import { AlertDialog, AlertDialogContent, AlertDialogHeader, AlertDialogTitle, AlertDialogDescription, AlertDialogFooter, AlertDialogAction } from "@/components/ui/alert-dialog";
 
 const STORAGE_KEY = "my_orders_columns";
+
+// 存放天数提示：「存放 12 天 · 剩 78 天」，只在库内订单显示
+function getStorageHint(order) {
+  if (!order?.in_warehouse_date) return null;
+  if (!["in_warehouse", "in_storage"].includes(order.order_status)) return null;
+  const toTime = (v) => {
+    if (!v) return null;
+    const t = new Date(String(v).replace(" ", "T")).getTime();
+    return Number.isNaN(t) ? null : t;
+  };
+  const start = toTime(order.in_warehouse_date);
+  if (start === null) return null;
+  const days = Math.max(0, Math.floor((Date.now() - start) / 86400000));
+  const deadline = toTime(order.storage_deadline_at);
+  if (deadline === null) return `存放 ${days} 天`;
+  const remain = Math.ceil((deadline - Date.now()) / 86400000);
+  return remain >= 0 ? `存放 ${days} 天 · 剩 ${remain} 天` : `存放 ${days} 天 · 已超期 ${Math.abs(remain)} 天`;
+}
+
+// 分组里的订单列表：拼邮池分组用 pool_orders，拆单分组用 split_orders
+function groupOrdersOf(group) {
+  if (Array.isArray(group?.pool_orders) && group.pool_orders.length > 0) return group.pool_orders;
+  if (Array.isArray(group?.split_orders) && group.split_orders.length > 0) return group.split_orders;
+  return [];
+}
+
+// 后付款订单：货款延后到付国际运费时一起收，列表上不出现独立的「付款」入口
+function isDeferredOrder(order) {
+  if (!order) return false;
+  return order.payment_status === "deferred" || order.payment_mode === "deferred";
+}
 
 const IS_DEV_MOCK = import.meta.env.VITE_DEV_MOCK === 'true';
 
@@ -116,52 +150,94 @@ function CellValue({ col, order }) {
           </div>;
     }
     case "order_number": {
-      const isSplitPending = order.has_split_marker && !order.parent_order_id && order.split_index !== -1;
-      return <span className="font-mono text-xs text-gray-500">{order.order_number ? `${order.order_number}${isSplitPending ? " - 00" : ""}` : "-"}</span>;
+      // 拆单后的主订单展示为 -00（子订单号本身带 -01/-02…）
+      const isSplitParent = order.has_split_marker && !order.parent_order_id && order.split_index === 0;
+      return <span className="font-mono text-xs text-gray-500">{order.order_number ? `${order.order_number}${isSplitParent ? " - 00" : ""}` : "-"}</span>;
     }
-    case "product_name":
+    case "product_name": {
+      const storeTag = resolveStoreTag(order, col._rules || []);
       return (
-        <TooltipProvider delayDuration={1000}>
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <span className="text-sm font-medium text-gray-900 truncate block">{order.product_name}</span>
-            </TooltipTrigger>
-            <TooltipContent side="top" className="max-w-xs">
-              <p>{order.product_name}</p>
-            </TooltipContent>
-          </Tooltip>
-        </TooltipProvider>
+        <div className="flex items-center gap-1.5 min-w-0">
+          {storeTag.tag_label && storeTag.tag_label !== "其它" && (
+            <Badge className={`text-[10px] px-1.5 py-0 shrink-0 ${storeTag.tag_color}`}>
+              {storeTag.tag_label}
+            </Badge>
+          )}
+          <TooltipProvider delayDuration={1000}>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <span className="text-sm font-medium text-gray-900 truncate block">{order.product_name}</span>
+              </TooltipTrigger>
+              <TooltipContent side="top" className="max-w-xs">
+                <p>{order.product_name}</p>
+              </TooltipContent>
+            </Tooltip>
+          </TooltipProvider>
+        </div>
       );
+    }
     case "payable_amount": {
       if (order.order_status === "payment_pending" || order.order_status === "awaiting_payment_confirmation") {
         return <span className="text-sm text-gray-400">-</span>;
       }
       const amt = order.payable_amount;
       const cur = order.payment_currency || order.prepayment_currency || "JPY";
+      // 预付款标记：直接预付（prepay），或用记账支付预付款金额（credit/credit_weekly/credit_monthly）
+      const prepayMode = order.payment_mode === "prepay"
+        || String(order.payment_mode || "").startsWith("credit");
+      const prepayBadge = prepayMode && Number(order.prepayment_amount_jpy || 0) > 0 && (
+        <span className="inline-flex items-center gap-1 text-[10px] bg-sky-50 text-sky-700 border border-sky-200 px-1.5 py-0.5 rounded-full font-medium w-fit">
+          <CreditCard className="w-2.5 h-2.5" />预付款
+        </span>
+      );
+      let amountNode = null;
       if (!amt || amt <= 0) {
         const legacy = order.prepayment_amount_jpy || order.paid_amount || order.full_payment_amount;
-        if (!legacy) return <span className="text-sm text-gray-700">-</span>;
-        if (cur === "CNY") {
-          const num = parseFloat(legacy);
-          const display = num % 1 === 0 ? String(num) : String(parseFloat(num.toFixed(2)));
-          return <span className="text-sm text-gray-700">{`${display} yuan`}</span>;
+        if (legacy) {
+          if (cur === "CNY") {
+            const num = parseFloat(legacy);
+            const display = num % 1 === 0 ? String(num) : String(parseFloat(num.toFixed(2)));
+            amountNode = <span className="text-sm text-gray-700">{`${display} yuan`}</span>;
+          } else {
+            amountNode = <span className="text-sm text-gray-700">{`${Math.round(legacy).toLocaleString()} yen`}</span>;
+          }
         }
-        return <span className="text-sm text-gray-700">{`${Math.round(legacy).toLocaleString()} yen`}</span>;
-      }
-      if (cur === "CNY") {
+      } else if (cur === "CNY") {
         const num = parseFloat(amt);
         const display = num % 1 === 0 ? String(num) : String(parseFloat(num.toFixed(2)));
-        return <span className="text-sm text-gray-700 font-medium">{`${display} yuan`}</span>;
+        amountNode = <span className="text-sm text-gray-700 font-medium">{`${display} yuan`}</span>;
+      } else {
+        amountNode = <span className="text-sm text-gray-700 font-medium">{`${Math.round(amt).toLocaleString()} yen`}</span>;
       }
-      return <span className="text-sm text-gray-700 font-medium">{`${Math.round(amt).toLocaleString()} yen`}</span>;
+      if (!amountNode) return <span className="text-sm text-gray-700">-</span>;
+      return (
+        <div className="flex flex-col items-start gap-1">
+          {amountNode}
+          {prepayBadge}
+        </div>
+      );
     }
     case "weight_g":
       return <span className="text-sm text-gray-700">{order.weight_g ? `${order.weight_g}g` : "-"}</span>;
     case "order_status":
       return (
-        <Badge className={`text-xs ${getStatusColor(order.order_status, "user")}`}>
-          {getStatusLabel(order.order_status, "user")}
-        </Badge>
+        <div className="flex flex-col items-start gap-1">
+          <Badge className={`text-xs whitespace-nowrap ${getStatusColor(order.order_status, "user")}`}>
+            {getStatusLabel(order.order_status, "user")}
+          </Badge>
+          {String(order.payment_mode || "").startsWith("credit") && (
+            <span className="inline-flex items-center gap-1 text-[10px] bg-indigo-50 text-indigo-700 border border-indigo-200 px-1.5 py-0.5 rounded-full font-medium whitespace-nowrap">
+              <CreditCard className="w-2.5 h-2.5" />
+              {order.payment_mode === "credit_weekly" ? "记账 · 周结" : "记账 · 月结"}
+            </span>
+          )}
+          <StorageStatusBadge status={order.storage_status} feeAccrued={order.storage_fee_accrued} />
+          {getStorageHint(order) && (
+            <span className={`text-[11px] ${order.storage_status === "expired" ? "text-red-500" : "text-gray-500"}`}>
+              {getStorageHint(order)}
+            </span>
+          )}
+        </div>
       );
     case "product_description":
       return <span className="text-xs text-gray-600 line-clamp-2 max-w-[200px]">{order.product_description || "-"}</span>;
@@ -190,9 +266,7 @@ function CellValue({ col, order }) {
     case "submit_date":
       return <span className="text-xs text-gray-700">{order.created_date ? new Date(order.created_date).toLocaleDateString("zh-CN") : "-"}</span>;
     case "online_store_tag": {
-      const tagRules = col._rules || [];
-      const firstUrl = (order.product_url || "").split("\n").map(s => s.trim()).filter(Boolean)[0] || "";
-      const tagResult = matchStoreTagResult(firstUrl, tagRules);
+      const tagResult = resolveStoreTag(order, col._rules || []);
       return <Badge className={`text-xs ${tagResult.tag_color}`}>{tagResult.tag_label}</Badge>;
     }
     case "purchased_date":
@@ -296,6 +370,8 @@ export default function MyOrders() {
   const [showArchived, setShowArchived] = useState(false);
   const { pageSize, setPageSize, currentPage, setCurrentPage, resetPage, PAGE_SIZES } = usePageSize("my_orders_page_size", 20);
   const [pageData, setPageData] = useState({});
+  // 入库后拆单：当前要申请的订单 / 提交后刷新用
+  const [splitRequestOrder, setSplitRequestOrder] = useState(null);
   const [pendingEditRequests, setPendingEditRequests] = useState([]);
   const [archiveTargetOrder, setArchiveTargetOrder] = useState(null);
   const [deliverTargetOrder, setDeliverTargetOrder] = useState(null);
@@ -340,15 +416,18 @@ export default function MyOrders() {
       quantity: o.quantity ?? 1,
       prepayment_amount: o.prepayment_amount ?? o.prepayment_amount_jpy ?? 0,
       prepayment_currency: o.prepayment_currency || "JPY",
+      full_payment_amount: o.full_payment_amount ?? 0,
+      full_payment_currency: o.full_payment_currency || null,
       paid_amount: o.paid_amount ?? 0,
       paid_amount_jpy: o.paid_amount_jpy ?? null,
       order_stage_payment_jpy: o.order_stage_payment_jpy ?? o.prepayment_amount_jpy ?? null,
     }) : o;
-    // grouping_orders: [{ order: {...}|null, pool_orders: [...] }]，按池分组
+    // grouping_orders: [{ order: {...}|null, pool_orders: [...], split_orders: [...] }]
     const rawGroups = data.grouping_orders || [];
     const freshGroups = rawGroups.map(g => ({
       order: normalizeOrder(g.order),
       pool_orders: (g.pool_orders || []).map(normalizeOrder),
+      split_orders: (g.split_orders || []).map(normalizeOrder),
     }));
     setOrders(freshGroups);
     setTotal(data.total || 0);
@@ -429,6 +508,24 @@ export default function MyOrders() {
    * 申请发货
    * @param {*} order 
    */
+  const handleCancelSplitRequest = async (requestId) => {
+    if (!requestId || actionLoading) return;
+    setActionLoading(true);
+    try {
+      const res = await base44.functions.invoke('order/split/cancel', { request_id: requestId });
+      const code = res?.code;
+      if (code !== 0 && code !== 200) {
+        throw new Error(res?.data?.msg || '取消失败');
+      }
+      toast.success('已取消拆单申请');
+      fetchOrders(user);
+    } catch (err) {
+      persistentToastError(err?.response?.data?.message || err?.message || '取消失败');
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
   const handleConfirmDelivered = async (orders) => {
     setActionLoading(true);
     try {
@@ -510,10 +607,10 @@ export default function MyOrders() {
   const handleArchiveOrder = async (target) => {
     setActionLoading(true);
     try {
-      // 支持单个 order 或多商品组 { pool_orders: [...] }，一次存档整组
-      const ids = Array.isArray(target?.pool_orders)
-        ? target.pool_orders.map(o => o.id)
-        : [target.id];
+      // 支持单个 order、拼邮池多商品组 { pool_orders: [...] }、拆单组 { split_orders: [...] }，一次存档整组
+      const ids = target?.order
+        ? [target.order.id]
+        : groupOrdersOf(target).map(o => o.id);
       const payload = ids.map(id => ({ id }));
 
       await base44.functions.invoke('order/info/handleArchive', payload);
@@ -535,8 +632,8 @@ export default function MyOrders() {
   // Pagination — 后端已分页，直接用 orders
   const pagedFiltered = orders;
 
-  // 拍平所有订单（单商品 order + 多商品 pool_orders），供批量筛选/全选用
-  const flatOrders = orders.flatMap(g => (g.order ? [g.order] : (g.pool_orders || [])));
+  // 拍平所有订单（单商品 order + 拼邮池 pool_orders + 拆单 split_orders），供批量筛选/全选用
+  const flatOrders = orders.flatMap(g => (g.order ? [g.order] : groupOrdersOf(g)));
 
   // Orders eligible for bulk notify (in_warehouse only) — operate on full filtered, not paged
   const inWarehouseOrders = flatOrders.filter(o => o.order_status === "in_warehouse");
@@ -546,8 +643,10 @@ export default function MyOrders() {
   const selectedInStorage = flatOrders.filter(o => selectedIds.includes(o.id) && o.order_status === "in_storage");
 
   // Orders eligible for bulk payment
-  const paymentPendingOrders = flatOrders.filter(o => o.order_status === "payment_pending" && o.payment_status !== "awaiting_confirmation");
-  const selectedPaymentPending = flatOrders.filter(o => selectedIds.includes(o.id) && o.order_status === "payment_pending" && o.payment_status !== "awaiting_confirmation");
+  // 注意：这里必须包含拆单子单，否则表头「全选」勾不上整个拆单组；
+  // 真正发起批量付款时再用 selectedPaymentPending 排除子单（付款只挂在父单上）。
+  const paymentPendingOrders = flatOrders.filter(o => o.order_status === "payment_pending" && o.payment_status !== "awaiting_confirmation" && !isDeferredOrder(o));
+  const selectedPaymentPending = flatOrders.filter(o => !o.parent_order_id && selectedIds.includes(o.id) && o.order_status === "payment_pending" && o.payment_status !== "awaiting_confirmation" && !isDeferredOrder(o));
 
   // Orders eligible for bulk archive (only if user has archive permission)
   const deliveredOrders = canArchiveOrder ? flatOrders.filter(o => o.order_status === "delivered" && !o.is_archived) : [];
@@ -562,9 +661,9 @@ export default function MyOrders() {
     setSelectedIds(prev => prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]);
   };
 
-  // 整组选中/取消（多商品组 checkbox）：把 pool_orders 所有 id 并入/移出 selectedIds
+  // 整组选中/取消（多商品组 / 拆单组 checkbox）：把组内所有 id 并入/移出 selectedIds
   const toggleGroup = (group) => {
-    const ids = (group.pool_orders || []).map(o => o.id);
+    const ids = groupOrdersOf(group).map(o => o.id);
     const allSelected = ids.every(id => selectedIds.includes(id));
     if (allSelected) setSelectedIds(prev => prev.filter(id => !ids.includes(id)));
     else setSelectedIds(prev => [...new Set([...prev, ...ids])]);
@@ -601,7 +700,7 @@ export default function MyOrders() {
   };
 
   const renderOrderActions = (order) => (
-    <div className="flex flex-col gap-1">
+    <div className="flex flex-col items-start gap-1">
       {(order.unread_roles || []).includes("user") && (
         <span className="inline-flex items-center gap-1 text-xs bg-red-100 text-red-600 border border-red-200 px-1.5 py-0.5 rounded-full font-medium animate-pulse w-fit">
           <span className="w-1.5 h-1.5 rounded-full bg-red-500" />新消息
@@ -614,11 +713,71 @@ export default function MyOrders() {
           {order.pool?.pool_code || order.pool_code}
         </button>
       )}
-      {order.order_status === "payment_pending" && order.payment_status !== "awaiting_confirmation" && (() => {
-        const isFullPayOnce = order.payment_mode === "fullpay_once";
-        return (
-          <Button size="sm" className="h-7 text-xs bg-red-600 hover:bg-red-700" onClick={() => setPaymentOrder(order)}>
-            <CreditCard className="w-3 h-3 mr-1" />{isFullPayOnce ? "全额付款" : "付款"}
+      {isDeferredOrder(order) && (
+        <span className="inline-flex items-center gap-1 text-xs bg-amber-50 text-amber-700 border border-amber-200 px-1.5 py-0.5 rounded-full font-medium">
+          <Truck className="w-3 h-3" />后付款 · 运费时结清
+        </span>
+      )}
+      {order.order_status === "awaiting_payment_confirmation" && (
+        <div className="flex flex-col gap-1 items-start">
+          <Button size="sm" variant="outline" className="h-7 text-xs px-2" onClick={() => setSelectedOrder(order)}>
+            <FileText className="w-3 h-3 mr-1" />查看详情
+          </Button>
+          {!order.parent_order_id && (
+            <Button size="sm" variant="outline" className="h-7 text-xs px-2 text-blue-600 border-blue-200 hover:bg-blue-50" onClick={() => setPaymentOrder(order)}>
+              <Upload className="w-3 h-3 mr-1" />重新上传凭证
+            </Button>
+          )}
+        </div>
+      )}
+      {order.order_status === "payment_pending" && order.payment_status !== "awaiting_confirmation" && !isDeferredOrder(order) && (
+        order.parent_order_id ? (
+          // 拆单产生的子订单共用父订单的付款记录，付款只在父单上操作
+          <span className="text-xs text-gray-400">请在主订单付款</span>
+        ) : (() => {
+          const isFullPayOnce = order.payment_mode === "fullpay_once";
+          return (
+            <Button size="sm" className="h-7 text-xs bg-red-600 hover:bg-red-700" onClick={() => setPaymentOrder(order)}>
+              <CreditCard className="w-3 h-3 mr-1" />{isFullPayOnce ? "全额付款" : "付款"}
+            </Button>
+          );
+        })()
+      )}
+      {pageData?.preShipmentEnabled && !isDeferredOrder(order) && ["payment_pending", "paid", "pending_purchase", "purchased", "in_warehouse"].includes(order.order_status) && (() => {
+        const inOfficialPoolPlan = order.pre_shipment?.consType === "official_pool"
+          && !order.consolidation_pool_id
+          && ["submitted", "pending_payment", "staged", "consumed"].includes(order.pre_shipment_status);
+        if (inOfficialPoolPlan) {
+          // 已进入官方拼邮计划（用户提交或管理员拉进看板）：只展示状态，不再给「修改预出货」入口
+          const waitingPayment = order.pre_shipment_status === "pending_payment";
+          return (
+            <span className={`inline-flex items-center gap-1 text-xs border px-1.5 py-0.5 rounded-full font-medium ${waitingPayment
+              ? "bg-amber-100 text-amber-700 border-amber-200"
+              : "bg-teal-100 text-teal-700 border-teal-300"}`}>
+              <Truck className="w-3 h-3" />{waitingPayment ? "预出货待付款生效" : "等待拼邮完成"}
+            </span>
+          );
+        }
+        return (["submitted", "pending_payment", "consumed"].includes(order.pre_shipment_status)) ? (
+          <div className="flex flex-col items-start gap-1">
+            {order.pre_shipment_status === "pending_payment" ? (
+              <span className="inline-flex items-center gap-1 text-xs bg-amber-100 text-amber-700 border border-amber-200 px-1.5 py-0.5 rounded-full font-medium">
+                <Truck className="w-3 h-3" />预出货待付款生效
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1 text-xs bg-purple-100 text-purple-700 border border-purple-200 px-1.5 py-0.5 rounded-full font-medium">
+                <Truck className="w-3 h-3" />已预出货
+              </span>
+            )}
+            <Button size="sm" variant="outline" className="h-7 text-xs text-purple-700 border-purple-200 hover:bg-purple-50"
+              onClick={() => navigate(createPageUrl("PreShipmentForm") + `?order_id=${order.id}`)}>
+              修改预出货
+            </Button>
+          </div>
+        ) : (
+          <Button size="sm" variant="outline" className="h-7 text-xs text-purple-700 border-purple-200 hover:bg-purple-50"
+            onClick={() => navigate(createPageUrl("PreShipmentForm") + `?order_id=${order.id}`)}>
+            <Truck className="w-3 h-3 mr-1" />预出货
           </Button>
         );
       })()}
@@ -633,28 +792,57 @@ export default function MyOrders() {
             </span>
           );
         }
+        const pendingSplit = (pageData?.split_requests || []).find(
+          r => Number(r.order_id) === Number(order.id)
+        );
+        // 官方拼邮计划中的订单：状态已在预出货那块统一展示，这里不再给「通知发货」入口
+        if (order.pre_shipment?.consType === "official_pool"
+          && ["submitted", "pending_payment", "staged", "consumed"].includes(order.pre_shipment_status)
+          && !order.consolidation_pool_id) {
+          return null;
+        }
         return (
-          <Button size="sm" className="h-7 text-xs bg-teal-600 hover:bg-teal-700"
-            disabled={shipmentLoading}
-            onClick={async () => {
-              const orderIds = [order.id];
-              const cached = getNotifyShipmentCache(orderIds);
-              if (cached) { setShipmentInitialData(cached); setShipmentOrder(order); return; }
-              setShipmentLoading(true);
-              try {
-                const r = await base44.functions.invoke('order/info/findOrderForNotifyShipment', { id: null, data: { order_ids: orderIds } });
-                setNotifyShipmentCache(orderIds, r.data);
-                setShipmentInitialData(r.data);
-                setShipmentOrder(order);
-              } catch (err) {
-                persistentToastError('获取发货信息失败');
-              } finally {
-                setShipmentLoading(false);
-              }
-            }}>
-            {shipmentLoading ? <Loader2 className="w-3 h-3 mr-1 animate-spin" /> : <Truck className="w-3 h-3 mr-1" />}
-            {shipmentLoading ? '加载中...' : '通知发货'}
-          </Button>
+          <div className="flex flex-col items-start gap-1">
+            <Button size="sm" className="h-7 text-xs bg-teal-600 hover:bg-teal-700 shrink-0"
+              disabled={shipmentLoading || !!pendingSplit}
+              title={pendingSplit ? "有拆单申请在审核中，暂时不能通知发货" : undefined}
+              onClick={async () => {
+                const orderIds = [order.id];
+                const cached = getNotifyShipmentCache(orderIds);
+                if (cached) { setShipmentInitialData(cached); setShipmentOrder(order); return; }
+                setShipmentLoading(true);
+                try {
+                  const r = await base44.functions.invoke('order/info/findOrderForNotifyShipment', { id: null, data: { order_ids: orderIds } });
+                  setNotifyShipmentCache(orderIds, r.data);
+                  setShipmentInitialData(r.data);
+                  setShipmentOrder(order);
+                } catch (err) {
+                  persistentToastError('获取发货信息失败');
+                } finally {
+                  setShipmentLoading(false);
+                }
+              }}>
+              {shipmentLoading ? <Loader2 className="w-3 h-3 mr-1 animate-spin" /> : <Truck className="w-3 h-3 mr-1" />}
+              {shipmentLoading ? '加载中...' : '通知发货'}
+            </Button>
+            {pendingSplit ? (
+              <>
+                <span className="inline-flex items-center gap-1 text-xs bg-indigo-100 text-indigo-700 border border-indigo-200 px-1.5 py-0.5 rounded-full font-medium">
+                  <Scissors className="w-3 h-3" />拆单审核中
+                </span>
+                <Button size="sm" variant="outline" className="h-7 text-xs text-red-600 border-red-200 hover:bg-red-50"
+                  disabled={actionLoading}
+                  onClick={() => handleCancelSplitRequest(pendingSplit.id)}>
+                  <X className="w-3 h-3 mr-1" />取消拆单
+                </Button>
+              </>
+            ) : (allowSplitAfterWarehouse && !order.parent_order_id && !order.has_split_marker) && (
+              <Button size="sm" variant="outline" className="h-7 text-xs text-indigo-600 border-indigo-200 hover:bg-indigo-50"
+                onClick={() => setSplitRequestOrder(order)}>
+                <Scissors className="w-3 h-3 mr-1" />拆单
+              </Button>
+            )}
+          </div>
         );
       })()}
       {order.order_status === "in_storage" && (
@@ -833,7 +1021,7 @@ export default function MyOrders() {
     const pool = repr.pool || {};
     const status = repr.order_status;
     return (
-      <div className="flex flex-col gap-1">
+      <div className="flex flex-col items-start gap-1">
         {status === "in_storage" && (
           <div className="flex flex-col gap-1 items-start">
             <span className="inline-flex items-center gap-1 text-xs bg-indigo-100 text-indigo-700 border border-indigo-200 px-1.5 py-0.5 rounded-full font-medium">
@@ -1126,7 +1314,7 @@ export default function MyOrders() {
               </th>
               {visibleCols.map(col => (
                 <th key={col.key}
-                  className={`px-3 py-2 text-left text-xs font-medium text-gray-500 whitespace-nowrap ${col.sortable ? "cursor-pointer select-none hover:text-gray-800" : ""}`}
+                  className={`px-3 py-2 text-left text-xs font-medium text-gray-500 whitespace-nowrap ${col.key === "order_status" ? "w-[162px]" : ""} ${col.sortable ? "cursor-pointer select-none hover:text-gray-800" : ""}`}
                   onClick={() => col.sortable && handleSort(col.key)}>
                   <div className="flex items-center gap-1">
                     {col.label}
@@ -1138,7 +1326,7 @@ export default function MyOrders() {
                   </div>
                 </th>
               ))}
-              <th className="px-3 py-2 text-left text-xs font-medium text-gray-500">操作</th>
+              <th className="px-3 py-2 text-left text-xs font-medium text-gray-500 w-[168px] whitespace-nowrap">操作</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-gray-100">
@@ -1154,15 +1342,15 @@ export default function MyOrders() {
                 </td>
               </tr>
             ) : pagedFiltered.map(group => {
-              const isPoolGroup = !group.order && (group.pool_orders || []).length > 0;
-              if (!isPoolGroup) {
+              const groupOrders = group.order ? [] : groupOrdersOf(group);
+              if (groupOrders.length === 0) {
                 // 分支①：单商品订单，照原单行
                 const order = group.order;
                 return (
                   <tr key={order.id} className={`hover:bg-gray-50 cursor-pointer ${selectedIds.includes(order.id) ? "bg-teal-50/50" : ""}`}
                     onClick={() => setSelectedOrder(order)}>
                     <td className="px-3 py-3" onClick={e => e.stopPropagation()}>
-                      {!showArchived && (order.order_status === "in_warehouse" || order.order_status === "in_storage" || bulkDeliverStatuses.includes(order.order_status) || (order.order_status === "payment_pending" && order.payment_status !== "awaiting_confirmation") || (order.order_status === "delivered" && !order.is_archived)) && (
+                      {!showArchived && (order.order_status === "in_warehouse" || order.order_status === "in_storage" || bulkDeliverStatuses.includes(order.order_status) || (order.order_status === "payment_pending" && order.payment_status !== "awaiting_confirmation" && !isDeferredOrder(order)) || (order.order_status === "delivered" && !order.is_archived)) && (
                         <Checkbox checked={selectedIds.includes(order.id)} onCheckedChange={() => toggleSelect(order.id)} />
                       )}
                     </td>
@@ -1177,16 +1365,16 @@ export default function MyOrders() {
                   </tr>
                 );
               }
-              // 分支②：同池多商品，每个 pool_order 一行；checkbox/状态/操作 用 rowspan 纵跨整组并居中
-              const poolOrders = group.pool_orders;
-              const repr = poolOrders[0];
-              const span = poolOrders.length;
-              const allGroupSelected = poolOrders.every(o => selectedIds.includes(o.id));
-              const groupEligible = !showArchived && poolOrders.some(o =>
+              // 分支②：多商品组（同池拼邮 / 拆单），每个订单一行；checkbox/状态/操作 用 rowspan 纵跨整组并居中
+              const isPoolGroup = Array.isArray(group.pool_orders) && group.pool_orders.length > 0;
+              const repr = groupOrders[0];
+              const span = groupOrders.length;
+              const allGroupSelected = groupOrders.every(o => selectedIds.includes(o.id));
+              const groupEligible = !showArchived && groupOrders.some(o =>
                 o.order_status === "in_warehouse" || o.order_status === "in_storage" || bulkDeliverStatuses.includes(o.order_status) ||
-                (o.order_status === "payment_pending" && o.payment_status !== "awaiting_confirmation") ||
+                (o.order_status === "payment_pending" && o.payment_status !== "awaiting_confirmation" && !isDeferredOrder(o)) ||
                 (o.order_status === "delivered" && !o.is_archived));
-              return poolOrders.map((p, idx) => (
+              return groupOrders.map((p, idx) => (
                 <tr key={p.id} className={`hover:bg-gray-50 cursor-pointer ${allGroupSelected ? "bg-teal-50/50" : ""}`}
                   onClick={() => setSelectedOrder(p)}>
                   {/* checkbox：仅首行渲染，rowspan 纵跨整组，垂直居中 */}
@@ -1202,9 +1390,28 @@ export default function MyOrders() {
                     col.key === "order_status" ? (
                       idx === 0 ? (
                         <td key={col.key} className="px-3 py-3 align-middle" rowSpan={span}>
-                          <Badge className={`text-xs ${getStatusColor(repr.order_status, "user")}`}>
-                            {getStatusLabel(repr.order_status, "user")}
-                          </Badge>
+                          <div className="flex flex-col items-start gap-1">
+                            <Badge className={`text-xs whitespace-nowrap ${getStatusColor(repr.order_status, "user")}`}>
+                              {getStatusLabel(repr.order_status, "user")}
+                            </Badge>
+                            {isDeferredOrder(repr) && (
+                              <span className="inline-flex items-center gap-1 text-[10px] bg-amber-50 text-amber-700 border border-amber-200 px-1.5 py-0.5 rounded-full font-medium whitespace-nowrap">
+                                <Truck className="w-2.5 h-2.5" />后付款 · 运费时结清
+                              </span>
+                            )}
+                            {String(repr.payment_mode || "").startsWith("credit") && (
+                              <span className="inline-flex items-center gap-1 text-[10px] bg-indigo-50 text-indigo-700 border border-indigo-200 px-1.5 py-0.5 rounded-full font-medium whitespace-nowrap">
+                                <CreditCard className="w-2.5 h-2.5" />
+                                {repr.payment_mode === "credit_weekly" ? "记账 · 周结" : "记账 · 月结"}
+                              </span>
+                            )}
+                            <StorageStatusBadge status={repr.storage_status} feeAccrued={repr.storage_fee_accrued} />
+                            {getStorageHint(repr) && (
+                              <span className={`text-[11px] ${repr.storage_status === "expired" ? "text-red-500" : "text-gray-500"}`}>
+                                {getStorageHint(repr)}
+                              </span>
+                            )}
+                          </div>
                         </td>
                       ) : null
                     ) : (
@@ -1216,7 +1423,7 @@ export default function MyOrders() {
                   {/* 操作：仅首行渲染，rowspan 纵跨整组，垂直居中 */}
                   {idx === 0 && (
                     <td className="px-3 py-3 whitespace-nowrap align-middle" rowSpan={span} onClick={e => e.stopPropagation()}>
-                      {renderPoolActions(group)}
+                      {isPoolGroup ? renderPoolActions(group) : renderOrderActions(repr)}
                     </td>
                   )}
                 </tr>
@@ -1235,6 +1442,15 @@ export default function MyOrders() {
         onPageSizeChange={(s) => { setPageSize(s); resetPage(); }}
         className="mt-1"
       />
+
+      {splitRequestOrder && (
+        <SplitAfterWarehouseModal
+          order={splitRequestOrder}
+          currentUser={user}
+          onClose={() => setSplitRequestOrder(null)}
+          onSuccess={() => { setSplitRequestOrder(null); fetchOrders(user); }}
+        />
+      )}
 
       {selectedOrder && user && (
         <OrderDetailPanel

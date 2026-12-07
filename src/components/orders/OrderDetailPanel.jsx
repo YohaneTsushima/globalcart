@@ -4,22 +4,21 @@
  * 参考票务订单详情面板布局设计
  */
 import { useState, useEffect } from "react";
-import { X, ShoppingBag, Package, CreditCard, FileText, Image as ImageIcon, MessageSquare, Upload, Pencil, Check, Truck, Scissors, ExternalLink } from "lucide-react";
+import { X, ShoppingBag, Package, CreditCard, FileText, Image as ImageIcon, Pencil, Check, ExternalLink, AlertTriangle, Settings } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { ImageWithViewer } from "@/components/common/ImageViewer";
-import ReactMarkdown from "react-markdown";
 import OrderMessageThread from "@/components/orders/OrderMessageThread";
 import OrderCancellationModule from "@/components/orders/OrderCancellationModule";
+import OrderStorageInfo from "@/components/orders/OrderStorageInfo";
 import { useAuth } from "@/lib/AuthContext";
 import { usePermissions } from "@/hooks/usePermissions";
 import { base44 } from "@/api/base44Client";
 import { updateOrder, shippingPoolApi } from "@/lib/tenantApi";
 import { toast } from "sonner";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { getStatusLabel, getStatusColor } from "@/lib/orderStatus";
+import { resolveStoreTag, findMatchedRule, getOnlineStoreRules } from "@/lib/onlineStoreTag";
 
 const ORDER_STATUS_LABELS = {
   draft: "草稿",
@@ -65,7 +64,7 @@ const PAYMENT_METHOD_LABELS = {
   other: "其他",
 };
 
-export default function OrderDetailPanel({ orderId, onClose, onRefresh, currentUser, allowSplitAfterWarehouse = false }) {
+export default function OrderDetailPanel({ orderId, onClose, onRefresh, currentUser, allowSplitAfterWarehouse = false, onAdminEdit }) {
   const [activeTab, setActiveTab] = useState("overview");
   const { user: authUser } = useAuth();
   const { can } = usePermissions();
@@ -79,6 +78,16 @@ export default function OrderDetailPanel({ orderId, onClose, onRefresh, currentU
   const [order, setOrder] = useState(null);
   const [loading, setLoading] = useState(true);
   const [poolFees, setPoolFees] = useState(null);
+  const [storeTagRules, setStoreTagRules] = useState([]);
+
+  // 商城标签规则：只用于给历史订单展示「识别依据」，不参与标签本身的计算
+  useEffect(() => {
+    let cancelled = false;
+    getOnlineStoreRules()
+      .then(rules => { if (!cancelled) setStoreTagRules(rules || []); })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, []);
 
   useEffect(() => {
     if (!orderId) return;
@@ -192,9 +201,17 @@ export default function OrderDetailPanel({ orderId, onClose, onRefresh, currentU
               {order.user_name} · {order.user_email} · ×{order.quantity}
             </p>
           </div>
-          <button onClick={onClose} className="ml-3 p-1 hover:bg-gray-100 rounded">
-            <X className="w-5 h-5 text-gray-500" />
-          </button>
+          <div className="ml-3 flex items-center gap-2 shrink-0">
+            {isAdmin && onAdminEdit && (
+              <Button size="sm" variant="outline" className="h-8 text-xs" onClick={onAdminEdit}>
+                <Settings className="w-3.5 h-3.5 mr-1" />
+                管理员操作
+              </Button>
+            )}
+            <button onClick={onClose} className="p-1 hover:bg-gray-100 rounded">
+              <X className="w-5 h-5 text-gray-500" />
+            </button>
+          </div>
         </div>
 
         {/* Tabs */}
@@ -394,6 +411,20 @@ export default function OrderDetailPanel({ orderId, onClose, onRefresh, currentU
                     <span className="text-gray-500">商品名称</span>
                     <span className="font-medium text-gray-900">{order.product_name}</span>
                   </div>
+                  {(order.online_store_tag || order.product_url) && (() => {
+                    const storeTag = resolveStoreTag(order, storeTagRules);
+                    const firstUrl = String(order.product_url || "").split("\n").map(s => s.trim()).filter(Boolean)[0] || "";
+                    const keyword = storeTag.matched_rule?.keyword || findMatchedRule(firstUrl, storeTagRules)?.keyword;
+                    return (
+                      <div className="flex justify-between items-center">
+                        <span className="text-gray-500">商城标签</span>
+                        <span className="flex items-center gap-1.5">
+                          <Badge className={`text-xs ${storeTag.tag_color}`}>{storeTag.tag_label}</Badge>
+                          {keyword && <span className="text-[11px] text-gray-400">关键词：{keyword}</span>}
+                        </span>
+                      </div>
+                    );
+                  })()}
                   {/* <div className="flex justify-between">
                     <span className="text-gray-500">数量</span>
                     <span className="font-medium text-gray-900">×{order.quantity}</span>
@@ -414,6 +445,11 @@ export default function OrderDetailPanel({ orderId, onClose, onRefresh, currentU
                   )}
                 </div>
               </div>
+
+              {/* 仓储信息（入库后显示存放天数、期限与超期费用） */}
+              {order.in_warehouse_date && (
+                <OrderStorageInfo order={order} />
+              )}
 
               {/* Payment info */}
               {order.order_status !== 'payment_pending' && (
@@ -444,6 +480,7 @@ export default function OrderDetailPanel({ orderId, onClose, onRefresh, currentU
                         pending: "待处理", 
                         awaiting_payment: "待付款", 
                         awaiting_confirmation: "待确认", 
+                        deferred: "后付款（运费时结算）", 
                         paid: "已付款", 
                         underpaid: "不足额", 
                         overpaid: "超额", 
@@ -546,6 +583,26 @@ export default function OrderDetailPanel({ orderId, onClose, onRefresh, currentU
           {/* ===== MESSAGES & CANCEL TAB ===== */}
           {activeTab === "messages" && (
             <div className="space-y-4">
+              {/* 已取消订单：展示取消理由与取消时间 */}
+              {order.order_status === "cancelled" && (
+                <div className="border border-red-200 bg-red-50/60 rounded-lg p-3 space-y-1.5">
+                  <div className="flex items-center gap-1.5 text-sm font-medium text-red-700">
+                    <AlertTriangle className="w-4 h-4" />取消理由
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {order.cancel_category && (
+                      <Badge className="bg-white text-red-700 border border-red-200">{order.cancel_category}</Badge>
+                    )}
+                    {order.cancelled_at && (
+                      <span className="text-xs text-gray-500">取消时间：{formatDate(order.cancelled_at)}</span>
+                    )}
+                  </div>
+                  <p className="text-sm text-gray-700 whitespace-pre-wrap">
+                    {order.cancel_reason || "（未记录取消理由）"}
+                  </p>
+                </div>
+              )}
+
               {/* Message thread */}
               <OrderMessageThread
                 order={order}
@@ -643,14 +700,50 @@ export default function OrderDetailPanel({ orderId, onClose, onRefresh, currentU
                     </div>
                   )}
 
-                  {/* Subtotal */}
-                  {order.payment_mode !== 'fullpay_once' && (
-                  <div className="border-t border-green-300 pt-2 flex justify-between items-center text-base">
-                    <span className="font-semibold text-green-900">预付款总额</span>
-                    <span className="font-bold text-green-900">
-                      {formatCurrency(order.prepayment_amount_jpy || 0, order.prepayment_currency)}
-                    </span>
-                  </div>
+                  {/* Subtotal：预付款金额存的是 prepayment_amount（后端 DTO 不带 _jpy 后缀），后付款则显示货款 */}
+                  {order.payment_mode !== 'fullpay_once' && (() => {
+                    const prepayAmount = order.prepayment_amount_jpy ?? order.prepayment_amount;
+                    const isDeferred = order.payment_mode === 'deferred';
+                    const balanceDue = Number(order.order_balance_due_jpy || 0);
+                    const balanceSurcharge = Number(order.order_balance_surcharge_jpy || 0);
+                    const hasBalance = balanceDue > 0 || balanceSurcharge > 0;
+                    const balanceSettled = !!order.order_balance_settled;
+                    // 有尾款时显示「货款总额 = 预付款 + 尾款」，避免只写 80% 让人以为总额就是 92
+                    const goodsTotal = Number(prepayAmount || 0) + balanceDue + balanceSurcharge;
+                    const label = isDeferred ? '货款（后付款，运费时结清）' : (hasBalance ? '货款总额' : '预付款总额');
+                    // prepayment_amount 一律按 JPY 存（prepayment_currency 可能被写成付款币种），没有金额就不渲染
+                    if (prepayAmount == null || Number(prepayAmount) <= 0) return null;
+                    return (
+                      <>
+                        <div className="border-t border-green-300 pt-2 flex justify-between items-center text-base">
+                          <span className="font-semibold text-green-900">{label}</span>
+                          <span className="font-bold text-green-900">
+                            {formatCurrency(hasBalance ? goodsTotal : Number(prepayAmount), 'JPY')}
+                          </span>
+                        </div>
+                        {hasBalance && (
+                          <div className="flex justify-between items-center text-xs text-green-600 pb-1">
+                            <span>
+                              已预付 {formatCurrency(Number(prepayAmount), 'JPY')}
+                              {balanceSurcharge > 0 && ` · 尾款加值 ${formatCurrency(balanceSurcharge, 'JPY')}`}
+                            </span>
+                            <span className={balanceSettled ? "text-green-600" : "text-amber-600"}>
+                              尾款 {formatCurrency(balanceDue, 'JPY')}{balanceSettled ? '（已随运费支付）' : '（随运费支付）'}
+                            </span>
+                          </div>
+                        )}
+                      </>
+                    );
+                  })()}
+
+                  {/* 记账订单走 credit_bill 扣额度，payment_method.paid_amount 为 0，单独标一行避免看起来「没付」 */}
+                  {!(order.paid_amount > 0) && String(order.payment_mode || "").startsWith("credit") && Number(order.prepayment_amount || 0) > 0 && (
+                    <div className="flex justify-between items-center py-1 text-blue-700">
+                      <span>已记账</span>
+                      <span className="font-medium">
+                        {formatCurrency(Number(order.prepayment_amount), 'JPY')}（记入记账账单，月结）
+                      </span>
+                    </div>
                   )}
 
                   {/* Paid amount */}
@@ -742,6 +835,29 @@ export default function OrderDetailPanel({ orderId, onClose, onRefresh, currentU
                         <span className="font-medium text-green-900">{formatCurrency(poolFees.packing_fee)}</span>
                       </div>
                     )}
+                    {(() => {
+                      // 预付款尾款：随这次运费一起收，结算后仍展示，标记「已支付」
+                      const balanceDue = Number(order.order_balance_due_jpy || 0);
+                      const balanceSurcharge = Number(order.order_balance_surcharge_jpy || 0);
+                      if (balanceDue <= 0 && balanceSurcharge <= 0) return null;
+                      const settled = !!order.order_balance_settled;
+                      return (
+                        <>
+                          {balanceDue > 0 && (
+                            <div className="flex justify-between items-center py-1">
+                              <span className="text-green-700">货款尾款（预付款剩余）{settled ? '（已支付）' : ''}</span>
+                              <span className="font-medium text-green-900">{formatCurrency(balanceDue)}</span>
+                            </div>
+                          )}
+                          {balanceSurcharge > 0 && (
+                            <div className="flex justify-between items-center py-1">
+                              <span className="text-green-700">尾款加值{settled ? '（已支付）' : ''}</span>
+                              <span className="font-medium text-green-900">{formatCurrency(balanceSurcharge)}</span>
+                            </div>
+                          )}
+                        </>
+                      );
+                    })()}
                   </div>
                 </div>
               )}
@@ -821,6 +937,33 @@ export default function OrderDetailPanel({ orderId, onClose, onRefresh, currentU
                       <div className="flex-1">
                         <div className="text-sm font-medium text-gray-900">已发货</div>
                         <div className="text-xs text-gray-500">{formatDate(order.shipped_date)}</div>
+                      </div>
+                    </div>
+                  )}
+                  {order.transit_shipped_date && (
+                    <div className="flex items-start gap-3">
+                      <div className="w-2 h-2 rounded-full bg-indigo-500 mt-1.5" />
+                      <div className="flex-1">
+                        <div className="text-sm font-medium text-gray-900">中转发货</div>
+                        <div className="text-xs text-gray-500">{formatDate(order.transit_shipped_date)}</div>
+                      </div>
+                    </div>
+                  )}
+                  {order.expected_arrival_date && (
+                    <div className="flex items-start gap-3">
+                      <div className="w-2 h-2 rounded-full bg-amber-500 mt-1.5" />
+                      <div className="flex-1">
+                        <div className="text-sm font-medium text-gray-900">预计到货</div>
+                        <div className="text-xs text-gray-500">{formatDate(order.expected_arrival_date)}</div>
+                      </div>
+                    </div>
+                  )}
+                  {order.cancelled_at && (
+                    <div className="flex items-start gap-3">
+                      <div className="w-2 h-2 rounded-full bg-red-500 mt-1.5" />
+                      <div className="flex-1">
+                        <div className="text-sm font-medium text-gray-900">订单取消</div>
+                        <div className="text-xs text-gray-500">{formatDate(order.cancelled_at)}</div>
                       </div>
                     </div>
                   )}

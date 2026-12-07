@@ -1,15 +1,16 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { tenantEntity } from "@/lib/tenantApi";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Save, Wallet, Clock } from "lucide-react";
+import { toast } from "sonner";
 
 function Toggle({ enabled, onToggle, color = "bg-blue-600" }) {
   return (
     <button type="button" onClick={onToggle}
-      className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors focus:outline-none ${enabled ? color : 'bg-gray-200'}`}>
+      className={`relative inline-flex h-6 w-11 flex-shrink-0 items-center rounded-full transition-colors focus:outline-none ${enabled ? color : 'bg-gray-200'}`}>
       <span className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${enabled ? 'translate-x-6' : 'translate-x-1'}`} />
     </button>
   );
@@ -31,14 +32,15 @@ export default function PaymentModeSettings({ settings, onReload }) {
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
 
-  const saveKey = async (key, value, description, category = 'fee') => {
-    const s = get(key);
-    if (s?.id) {
-      await tenantEntity.update('SiteSettings', s.id, { value });
-    } else {
-      await tenantEntity.create('SiteSettings', { key, value, description, category });
-    }
-  };
+  // settings 变化（如保存后 onReload）时同步本地表单，避免 useState 只在挂载时取初值
+  useEffect(() => {
+    const valueOf = (key) => settings?.find((s) => s.key === key)?.value;
+    setPrepayEnabled(valueOf('prepay_enabled') !== 'false');
+    setPrepayRate(valueOf('prepay_rate') || '80');
+    setSurchargeRate(valueOf('pre_shipment_balance_surcharge_rate') || '0');
+    setDeferredEnabled(valueOf('deferred_payment_enabled') !== 'false');
+    setDeferredRate(valueOf('deferred_payment_surcharge_rate') || '0');
+  }, [settings]);
 
   const handleSave = async () => {
     setSaving(true);
@@ -48,13 +50,24 @@ export default function PaymentModeSettings({ settings, onReload }) {
     const safeSr = (isNaN(sr) || sr < 0) ? '0' : String(sr);
     const dr = parseFloat(deferredRate);
     const safeDr = (isNaN(dr) || dr < 0) ? '0' : String(dr);
-    await Promise.all([
-      saveKey('prepay_enabled', prepayEnabled ? 'true' : 'false', '是否开启预付款'),
-      saveKey('prepay_rate', safePr, '预付款比率 (%)'),
-      saveKey('pre_shipment_balance_surcharge_rate', safeSr, '尾款加值比例 (%)'),
-      saveKey('deferred_payment_enabled', deferredEnabled ? 'true' : 'false', '是否允许后付款'),
-      saveKey('deferred_payment_surcharge_rate', safeDr, '后付款加算比例 (%)'),
-    ]);
+
+    // 一次请求提交全部 key，后端在同一事务内 upsert，避免逐条保存出现半截状态
+    const items = [
+      { key: 'prepay_enabled', value: prepayEnabled ? 'true' : 'false', description: '是否开启预付款', category: 'fee' },
+      { key: 'prepay_rate', value: safePr, description: '预付款比率 (%)', category: 'fee' },
+      { key: 'pre_shipment_balance_surcharge_rate', value: safeSr, description: '尾款加值比例 (%)', category: 'fee' },
+      { key: 'deferred_payment_enabled', value: deferredEnabled ? 'true' : 'false', description: '是否允许后付款', category: 'fee' },
+      { key: 'deferred_payment_surcharge_rate', value: safeDr, description: '后付款加算比例 (%)', category: 'fee' },
+    ];
+
+    try {
+      await tenantEntity.saveBatch('SiteSettings', items);
+    } catch (err) {
+      toast.error(err?.message || '保存失败，请重试');
+      setSaving(false);
+      return;
+    }
+
     setPrepayRate(safePr);
     setSurchargeRate(safeSr);
     setDeferredRate(safeDr);
@@ -82,7 +95,7 @@ export default function PaymentModeSettings({ settings, onReload }) {
         <div className="border border-yellow-200 rounded-xl p-3 bg-yellow-50/50 space-y-3">
           <div className="text-sm font-medium text-yellow-800">预付款设置</div>
           <div className="flex items-center justify-between pb-2 border-b border-yellow-100">
-            <div>
+            <div className="flex-1 min-w-0 pr-3">
               <Label className="text-sm">开启预付款</Label>
               <p className="text-xs text-gray-400 mt-0.5">关闭后，用户提交订单时不再需要预付款，提交即按全额计算</p>
             </div>
@@ -120,7 +133,7 @@ export default function PaymentModeSettings({ settings, onReload }) {
             <Clock className="w-3.5 h-3.5" />后付款设置
           </div>
           <div className="flex items-center justify-between pb-2 border-b border-purple-100">
-            <div>
+            <div className="flex-1 min-w-0 pr-3">
               <Label className="text-sm">允许后付款</Label>
               <p className="text-xs text-gray-400 mt-0.5">后付款 = 下单时不付货款，在支付运费时再一并支付货款</p>
             </div>

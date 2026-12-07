@@ -94,9 +94,50 @@ export async function fetchTenantConfig({ force = false } = {}) {
     const cached = getTenantConfigCache();
     if (cached) return cached;
   }
-  // const res = await base44.functions.invoke('getTenantConfigData', {});
-  const res = {};
-  const data = res.data || {};
+  // 基础配置由若干租户级实体拼装（旧的 getTenantConfigData 聚合接口已不存在）
+  const safeList = (entity, filter) =>
+    tenantEntity.list(entity, filter).then((rows) => rows || []).catch(() => []);
+
+  const [layout, siteSettings, shippingMethods, transitMethods, transitLocations, addons, storeTagRules] = await Promise.all([
+    tenantEntity.layoutConfig('SiteSettings').catch(() => null),
+    safeList('SiteSettings'),
+    safeList('ShippingMethod'),
+    safeList('TransitMethod'),
+    safeList('TransitLocation'),
+    safeList('AddonOption'),
+    safeList('StoreTagRule'),
+  ]);
+
+  // layoutConfig 只返回布局相关的几条，其余开关/费率在 SiteSettings 全量里，按 key 合并（layout 优先）
+  const settingsMap = new Map();
+  (Array.isArray(layout?.settings) ? layout.settings : []).forEach((s) => {
+    if (s?.key) settingsMap.set(s.key, s);
+  });
+  (siteSettings || []).forEach((s) => {
+    if (s?.key && !settingsMap.has(s.key)) settingsMap.set(s.key, s);
+  });
+  // 保持 [{ key, value }] 结构，供调用方自行摊平
+  const settings = Array.from(settingsMap.values());
+
+  // 国家列表存在 SiteSettings 的 tenant_countries_config（JSON 字符串）
+  let countriesConfig = null;
+  const countriesRow = settings.find((s) => s?.key === 'tenant_countries_config');
+  if (countriesRow?.value) {
+    try {
+      const parsed = JSON.parse(countriesRow.value);
+      if (Array.isArray(parsed)) countriesConfig = parsed;
+    } catch { /* 忽略非法 JSON */ }
+  }
+
+  const data = {
+    settings,
+    shippingMethods,
+    transitMethods,
+    transitLocations,
+    addons,
+    storeTagRules: (storeTagRules || []).filter((r) => r.is_active !== false),
+    countriesConfig,
+  };
   setTenantConfigCache(data);
   return data;
 }
@@ -165,6 +206,7 @@ export const tenantEntity = {
   update:       (entity, id, data)    => mutate(entity, 'update', { id, data }).then(r => r.result || r.data?.result || r),
   delete:       (entity, id)          => mutate(entity, 'delete', { id }),
   sync:         (entity, data)        => mutate(entity, 'sync', {data}).then(r => r?.result || r?.data?.result || r),
+  saveBatch:    (entity, settings)    => mutate(entity, 'saveBatch', { data: { settings } }).then(r => r?.data || r?.result || []),
   one:          (entity, id)          => mutate(entity, 'one', { id }),
   layoutConfig: (entity)              => mutate(entity, 'layoutConfig'),
   homeConfig:   (entity)              => mutate(entity, 'homeConfig'),
@@ -195,6 +237,14 @@ export const shippingPoolApi = {
   archived:                 (id, data)          => mutate('ShippingPool', 'archived', { id, data }).then(r => r),
   poolCreate:               (id, data)          => mutate('ShippingPool', 'poolCreate', { id, data }).then(r => r),
   handleCreate:             (data)              => mutate('ShippingPool', 'handleCreate', { data }).then(r => r),
+  // 官方拼邮看板：池创建 / 订单拖入 / 订单移出（后端直接挂在 /shipping/officialPool/*）
+  officialCreate:           (data)              => base44.functions.invoke('shipping/officialPool/create', data).then(r => r?.data || r),
+  officialList:             (orderId)           => base44.functions.invoke('shipping/officialPool/list', { order_id: orderId ?? null }).then(r => r?.data || []),
+  officialSuggestFee:       (poolId)            => base44.functions.invoke('shipping/officialPool/suggestFee', { pool_id: poolId ?? null }).then(r => r?.data || null),
+  officialMove:             (data)              => base44.functions.invoke('shipping/officialPool/moveOrders', data).then(r => r?.data ?? r),
+  officialRemove:           (data)              => base44.functions.invoke('shipping/officialPool/removeOrders', data).then(r => r?.data ?? r),
+  officialStage:            (data)              => base44.functions.invoke('shipping/officialPool/stage', data).then(r => r?.data ?? r),
+  officialUnstage:          (data)              => base44.functions.invoke('shipping/officialPool/unstage', data).then(r => r?.data ?? r),
 };
 
 // ─── ShippingPool Edit Request shortcuts ───────────────────────────────────────────────────
